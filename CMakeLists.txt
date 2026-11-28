@@ -52,6 +52,11 @@ if(ENABLE_QT_UI)
 	add_subdirectory(pcsx2-qt)
 endif()
 
+# iOS core framework for native frontends.
+if(IOS)
+	add_subdirectory(pcsx2-ios)
+endif()
+
 # Updater is Windows only for now.
 if (WIN32)
 	add_subdirectory(updater)
@@ -66,7 +71,7 @@ endif()
 # gsrunner
 if(ENABLE_GSRUNNER)
 	add_subdirectory(pcsx2-gsrunner)
-else()
+elseif(NOT IOS)
 	add_subdirectory(pcsx2-gsrunner EXCLUDE_FROM_ALL)
 endif()
 
@@ -81,7 +86,7 @@ No support will be provided, continue at your own risk.
 *********************************************************")
 endif()
 
-if(ARCH_ARM64)
+if(ARCH_ARM64 AND NOT IOS)
 	message(WARNING "
 *************** UNSUPPORTED CONFIGURATION ***************
 Apple Silicon support in PCSX2 is INCOMPLETE. There are

@@ -15,10 +15,21 @@ option(PACKAGE_MODE "Use this option to ease packaging of PCSX2 (developer/distr
 option(BUNDLE_EMOJI_FONT "Bundles Noto Color Emoji for systems whose system emoji font isn't usable by freetype" ON)
 option(POSITION_INDEPENDENT_CODE "Generate position-independent code. It is recommended that you leave this on." ON)
 
+# iOS ships the core as a framework driven by a native frontend: Metal only,
+# no Qt, no desktop test harnesses.
+if(IOS)
+	set(ENABLE_QT_UI OFF CACHE BOOL "" FORCE)
+	set(ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+	set(ENABLE_GSRUNNER OFF CACHE BOOL "" FORCE)
+	set(USE_VULKAN OFF CACHE BOOL "" FORCE)
+	set(USE_OPENGL OFF CACHE BOOL "" FORCE)
+	list(APPEND PCSX2_DEFS PCSX2_IOS=1)
+endif()
+
 #-------------------------------------------------------------------------------
 # Graphical option
 #-------------------------------------------------------------------------------
-if(NOT (WIN32 AND ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "arm64" OR "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "ARM64" OR "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "aarch64")))
+if(NOT IOS AND NOT (WIN32 AND ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "arm64" OR "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "ARM64" OR "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "aarch64")))
 	if(NOT APPLE)
 		option(USE_OPENGL "Enable OpenGL GS renderer" ON)
 	endif()
@@ -116,7 +127,11 @@ elseif("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "arm64" OR "${CMAKE_SYSTEM_PROCESSOR
        "${CMAKE_OSX_ARCHITECTURES}" STREQUAL "arm64")
 	message(STATUS "Building for Apple Silicon (ARM64).")
 	set(ARCH_ARM64 TRUE)
-	if(APPLE)
+	if(IOS)
+		# The framework loads with the host app on every iOS 15 device (A9+), so stay on the ARMv8.0
+		# baseline to avoid LSE/v8.x instructions in static initializers; schedule for modern cores.
+		add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-mcpu=apple-a7>" "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-mtune=apple-a14>")
+	elseif(APPLE)
 		# Min spec is an M1
 		add_compile_options("-march=armv8.4-a" "-mcpu=apple-m1")
 	else()
@@ -316,7 +331,7 @@ endif()
 # MacOS-specific things
 #-------------------------------------------------------------------------------
 
-if(NOT CMAKE_GENERATOR MATCHES "Xcode")
+if(NOT CMAKE_GENERATOR MATCHES "Xcode" AND NOT IOS)
 	# Assume Xcode builds aren't being used for distribution
 	# Helpful because Xcode builds don't build multiple metallibs for different macOS versions
 	# Also helpful because Xcode's interactive shader debugger requires apps be built for the latest macOS
@@ -343,4 +358,6 @@ if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
 	endif()
 
 	add_link_options(-Wl,-dead_strip,-dead_strip_dylibs)
+elseif(IOS)
+	add_link_options(-Wl,-dead_strip)
 endif()

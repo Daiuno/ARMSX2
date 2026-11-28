@@ -88,9 +88,11 @@ extern "C" DISCORD_EXPORT void Discord_Register(const char* applicationId, const
              "xdg-mime default discord-%s.desktop x-scheme-handler/discord-%s",
              applicationId,
              applicationId);
+#if !defined(__APPLE__)
     if (system(xdgMimeCommand) < 0) {
         fprintf(stderr, "Failed to register mime handler\n");
     }
+#endif
 }
 
 extern "C" DISCORD_EXPORT void Discord_RegisterSteamGame(const char* applicationId,

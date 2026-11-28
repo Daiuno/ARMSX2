@@ -7,6 +7,7 @@
 #include "GS/Renderers/SW/GSRasterizer.h"
 
 #include "common/Console.h"
+#include "common/HostSys.h"
 
 #include <fstream>
 
@@ -126,6 +127,11 @@ bool GSDrawScanline::SetupDraw(GSRasterizerData& data)
 	const GSScanlineGlobalData& global = data.global;
 
 #ifdef ENABLE_JIT_RASTERIZER
+#ifdef PCSX2_IOS
+	// Generated scanline code needs executable memory; without a JIT enabler use the C rasterizer.
+	if (HostSys::IsJITAvailable())
+#endif
+	{
 	data.draw_scanline = m_ds_map[global.sel];
 	if (!data.draw_scanline) [[unlikely]]
 		return false;
@@ -166,7 +172,9 @@ bool GSDrawScanline::SetupDraw(GSRasterizerData& data)
 	sel.notest = global.sel.notest;
 
 	return (data.setup_prim = m_sp_map[sel]) != nullptr;
-#else
+	}
+#endif
+#if !defined(ENABLE_JIT_RASTERIZER) || defined(PCSX2_IOS)
 	data.setup_prim = &GSDrawScanline::CSetupPrim;
 	data.draw_scanline = &GSDrawScanline::CDrawScanline;
 	data.draw_edge = global.sel.aa1 ? &GSDrawScanline::CDrawEdge : nullptr;

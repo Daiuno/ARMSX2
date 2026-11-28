@@ -1027,6 +1027,65 @@ void GSFreeWrappedMemory(void* ptr, size_t size, size_t repeat)
 	s_fh = NULL;
 }
 
+#elif defined(PCSX2_IOS)
+
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+
+static mach_port_t s_gs_mem_port = MACH_PORT_NULL;
+
+// The iOS sandbox has no shm_open: alias one mach memory entry `repeat` times back to back.
+void* GSAllocateWrappedMemory(size_t size, size_t repeat)
+{
+	pxAssert(s_gs_mem_port == MACH_PORT_NULL);
+
+	const mach_port_t task = mach_task_self();
+	memory_object_size_t entry_size = size;
+	if (mach_make_memory_entry_64(task, &entry_size, 0, MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
+			&s_gs_mem_port, MACH_PORT_NULL) != KERN_SUCCESS)
+	{
+		Console.Error("GS: mach_make_memory_entry_64(%zu) failed", size);
+		s_gs_mem_port = MACH_PORT_NULL;
+		return nullptr;
+	}
+
+	vm_address_t base = 0;
+	if (vm_allocate(task, &base, size * repeat, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+	{
+		Console.Error("GS: Failed to reserve %zu bytes for wrapped memory", size * repeat);
+		mach_port_deallocate(task, s_gs_mem_port);
+		s_gs_mem_port = MACH_PORT_NULL;
+		return nullptr;
+	}
+
+	for (size_t i = 0; i < repeat; i++)
+	{
+		vm_address_t addr = base + size * i;
+		if (vm_map(task, &addr, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, s_gs_mem_port, 0, FALSE,
+				VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS)
+		{
+			Console.Error("GS: Failed to map wrapped segment %zu", i);
+			vm_deallocate(task, base, size * repeat);
+			mach_port_deallocate(task, s_gs_mem_port);
+			s_gs_mem_port = MACH_PORT_NULL;
+			return nullptr;
+		}
+	}
+
+	return reinterpret_cast<void*>(base);
+}
+
+void GSFreeWrappedMemory(void* ptr, size_t size, size_t repeat)
+{
+	pxAssert(s_gs_mem_port != MACH_PORT_NULL);
+	if (s_gs_mem_port == MACH_PORT_NULL)
+		return;
+
+	vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(ptr), size * repeat);
+	mach_port_deallocate(mach_task_self(), s_gs_mem_port);
+	s_gs_mem_port = MACH_PORT_NULL;
+}
+
 #else
 
 #include <sys/mman.h>

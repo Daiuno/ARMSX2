@@ -4,11 +4,20 @@
 #include "Common.h"
 
 #include "VUmicro.h"
+#include "VUThreaded.h"
 #include "GS.h"
 #include "Gif_Unit.h"
 #include "MTVU.h"
 
+#include <atomic>
 #include <cfenv>
+
+static std::atomic<u64> s_vu1_steps{0};
+
+u64 VU1InterpConsumeSteps()
+{
+	return s_vu1_steps.exchange(0, std::memory_order_relaxed) + VUThreaded::ConsumeSteps();
+}
 
 extern void _vuFlushAll(VURegs* VU);
 extern void _vuXGKICKFlush(VURegs* VU);
@@ -29,6 +38,48 @@ void _vu1ExecLower(VURegs* VU, u32* ptr)
 
 int vu1branch = 0;
 
+namespace
+{
+	/// Register usage of one micro instruction pair; it depends only on the instruction words.
+	struct VU1DecodedPair
+	{
+		u64 raw;
+		bool valid;
+		_VURegsNum uregs;
+		_VURegsNum lregs;
+	};
+
+	VU1DecodedPair s_vu1_decoded[VU1_PROGSIZE / 8];
+
+	// MTVU: the VU thread cannot use VPU_STAT, so it tracks the running program and how it ended.
+	bool s_mtvu_running = false;
+	bool s_mtvu_dtbit = false;
+} // namespace
+
+/// Fills uregs/lregs like the upstream analysis calls, reusing the cached result while the pair is unchanged.
+static __fi void _vu1AnalyzePair(VURegs* VU, const u32* ptr, _VURegsNum& uregs, _VURegsNum& lregs)
+{
+	VU1DecodedPair& d = s_vu1_decoded[(VU->VI[REG_TPC].UL >> 3) & (std::size(s_vu1_decoded) - 1)];
+	u64 raw;
+	std::memcpy(&raw, ptr, sizeof(raw));
+	if (!d.valid || d.raw != raw) [[unlikely]]
+	{
+		std::memset(&d.uregs, 0, sizeof(d.uregs));
+		std::memset(&d.lregs, 0, sizeof(d.lregs));
+		VU->code = ptr[1];
+		VU1regs_UPPER_OPCODE[VU->code & 0x3f](&d.uregs);
+		if (!(ptr[1] & 0x80000000))
+		{
+			VU->code = ptr[0];
+			VU1regs_LOWER_OPCODE[VU->code >> 25](&d.lregs);
+		}
+		d.raw = raw;
+		d.valid = true;
+	}
+	uregs = d.uregs;
+	lregs = d.lregs;
+}
+
 static void _vu1Exec(VURegs* VU)
 {
 	_VURegsNum lregs;
@@ -36,6 +87,11 @@ static void _vu1Exec(VURegs* VU)
 	u32* ptr;
 
 	ptr = (u32*)&VU->Micro[VU->VI[REG_TPC].UL];
+
+	const bool cached = EmuConfig.Cpu.Recompiler.EnableEEOpt;
+	if (cached)
+		_vu1AnalyzePair(VU, ptr, uregs, lregs);
+
 	VU->VI[REG_TPC].UL += 8;
 
 	if (ptr[1] & 0x40000000) // E flag
@@ -44,7 +100,16 @@ static void _vu1Exec(VURegs* VU)
 	}
 	if (ptr[1] & 0x10000000) // D flag
 	{
-		if (VU0.VI[REG_FBRST].UL & 0x400)
+		if (THREAD_VU1)
+		{
+			// Matches microVU under MTVU: end the program and report it to the EE as a T-bit.
+			if (vu1Thread.vuFBRST & 0x400)
+			{
+				s_mtvu_dtbit = true;
+				VU->ebit = 1;
+			}
+		}
+		else if (VU0.VI[REG_FBRST].UL & 0x400)
 		{
 			VU0.VI[REG_VPU_STAT].UL |= 0x200;
 			hwIntcIrq(INTC_VU1);
@@ -53,7 +118,15 @@ static void _vu1Exec(VURegs* VU)
 	}
 	if (ptr[1] & 0x08000000) // T flag
 	{
-		if (VU0.VI[REG_FBRST].UL & 0x800)
+		if (THREAD_VU1)
+		{
+			if (vu1Thread.vuFBRST & 0x800)
+			{
+				s_mtvu_dtbit = true;
+				VU->ebit = 1;
+			}
+		}
+		else if (VU0.VI[REG_FBRST].UL & 0x800)
 		{
 			VU0.VI[REG_VPU_STAT].UL |= 0x400;
 			hwIntcIrq(INTC_VU1);
@@ -64,7 +137,8 @@ static void _vu1Exec(VURegs* VU)
 	//VUM_LOG("VU->cycle = %d (flags st=%x;mac=%x;clip=%x,q=%f)", VU->cycle, VU->statusflag, VU->macflag, VU->clipflag, VU->q.F);
 
 	VU->code = ptr[1];
-	VU1regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
+	if (!cached)
+		VU1regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
 
 	u64 cyclesBeforeOp = VU1.cycle-1;
 
@@ -83,7 +157,8 @@ static void _vu1Exec(VURegs* VU)
 		VU->VI[REG_I].UL = ptr[0];
 		//Lower not used, set to 0 to fill in the FMAC stall gap
 		//Could probably get away with just running upper stalls, but lets not tempt fate.
-		memset(&lregs, 0, sizeof(lregs));
+		if (!cached)
+			memset(&lregs, 0, sizeof(lregs));
 	}
 	else
 	{
@@ -96,8 +171,11 @@ static void _vu1Exec(VURegs* VU)
 		int discard = 0;
 
 		VU->code = ptr[0];
-		lregs.cycles = 0;
-		VU1regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+		if (!cached)
+		{
+			lregs.cycles = 0;
+			VU1regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+		}
 
 		_vuTestLowerStalls(VU, &lregs);
 		_vuTestPipes(VU);
@@ -191,16 +269,30 @@ static void _vu1Exec(VURegs* VU)
 		{
 			VU->VIBackupCycles = 0;
 			_vuFlushAll(VU);
-			VU0.VI[REG_VPU_STAT].UL &= ~0x100;
-			vif1Regs.stat.VEW = false;
 
-			if(VU1.xgkickenable)
-				_vuXGKICKTransfer(0, true);
-			// In instant VU mode, VU1 goes WAY ahead of the CPU, making the XGKick fall way behind
-			// We also have some code to update it in VIF Unpacks too, since in some games (Aggressive Inline) overwrite the XGKick data
-			// VU currently flushes XGKICK on end, so this isn't needed, yet
-			if (INSTANT_VU1)
-				VU1.xgkicklastcycle = cpuRegs.cycle;
+			if (THREAD_VU1)
+			{
+				// EE-side state (VPU_STAT, VEW, INTC) is owned by the EE thread; report through MTVU like microVU.
+				if (VU1.xgkickenable)
+					_vuXGKICKTransfer(0, true);
+				vu1Thread.mtvuInterrupts.fetch_or(s_mtvu_dtbit ? VU_Thread::InterruptFlagVUTBit : VU_Thread::InterruptFlagVUEBit,
+					std::memory_order_release);
+				s_mtvu_dtbit = false;
+				s_mtvu_running = false;
+			}
+			else
+			{
+				VU0.VI[REG_VPU_STAT].UL &= ~0x100;
+				vif1Regs.stat.VEW = false;
+
+				if(VU1.xgkickenable)
+					_vuXGKICKTransfer(0, true);
+				// In instant VU mode, VU1 goes WAY ahead of the CPU, making the XGKick fall way behind
+				// We also have some code to update it in VIF Unpacks too, since in some games (Aggressive Inline) overwrite the XGKick data
+				// VU currently flushes XGKICK on end, so this isn't needed, yet
+				if (INSTANT_VU1)
+					VU1.xgkicklastcycle = cpuRegs.cycle;
+			}
 		}
 	}
 
@@ -243,6 +335,12 @@ void InterpVU1::Reset()
 	VU1.ialuwritepos = 0;
 	VU1.ialureadpos = 0;
 	VU1.ialucount = 0;
+	VUThreaded::Reset();
+}
+
+void InterpVU1::Clear(u32 addr, u32 size)
+{
+	VUThreaded::Clear(addr, size);
 }
 
 void InterpVU1::SetStartPC(u32 startPC)
@@ -252,16 +350,39 @@ void InterpVU1::SetStartPC(u32 startPC)
 
 void InterpVU1::Step()
 {
+	s_vu1_steps.fetch_add(1, std::memory_order_relaxed);
 	VU1.VI[REG_TPC].UL &= VU1_PROGMASK;
 	vu1Exec(&VU1);
 }
 
 void InterpVU1::Execute(u32 cycles)
 {
+	if (VUThreaded::IsActive())
+	{
+		VUThreaded::Execute(cycles);
+		return;
+	}
+
 	const FPControlRegisterBackup fpcr_backup(EmuConfig.Cpu.VU1FPCR);
 
 	VU1.VI[REG_TPC].UL <<= 3;
 	u64 startcycles = VU1.cycle;
+
+	if (THREAD_VU1)
+	{
+		// On the VU thread the program runs to its E/D/T end; VPU_STAT may not even be set by the EE.
+		s_mtvu_running = true;
+		s_mtvu_dtbit = false;
+		while (s_mtvu_running && (VU1.cycle - startcycles) < cycles)
+			Step();
+		if (!s_mtvu_running && VU1.branch == 1)
+		{
+			VU1.VI[REG_TPC].UL = VU1.branchpc;
+			VU1.branch = 0;
+		}
+		VU1.VI[REG_TPC].UL >>= 3;
+		return;
+	}
 
 	while ((VU1.cycle - startcycles) < cycles)
 	{

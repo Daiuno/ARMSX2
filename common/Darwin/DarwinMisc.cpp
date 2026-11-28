@@ -20,13 +20,17 @@
 #include <sys/sysctl.h>
 #include <thread>
 #include <time.h>
+#include <unistd.h>
 #include <mach/mach_time.h>
 #include <mach/message.h>
 #include <mach/task.h>
 #include <mach/thread_state.h>
 #include <mutex>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
 #include <ApplicationServices/ApplicationServices.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#endif
 
 // Darwin (OSX) is a bit different from Linux when requesting properties of
 // the OS because of its BSD/Mach heritage. Helpfully, most of this code
@@ -136,6 +140,29 @@ std::string GetOSVersionString()
 	return type + " " + release + " " + arch;
 }
 
+#if TARGET_OS_IPHONE
+
+// The iOS frontend owns the idle timer and has no desktop cursor.
+bool Common::InhibitScreensaver(bool inhibit)
+{
+	return true;
+}
+
+void Common::SetMousePosition(int x, int y)
+{
+}
+
+bool Common::AttachMousePositionCb(std::function<void(int, int)> cb)
+{
+	return false;
+}
+
+void Common::DetachMousePositionCb()
+{
+}
+
+#else
+
 static IOPMAssertionID s_pm_assertion;
 
 bool Common::InhibitScreensaver(bool inhibit)
@@ -214,6 +241,8 @@ void Common::DetachMousePositionCb()
 	mouseRunLoopSource = nullptr;
 	mouseEventTap = nullptr;
 }
+
+#endif // TARGET_OS_IPHONE
 
 void Threading::Sleep(int ms)
 {
@@ -318,7 +347,7 @@ size_t HostSys::GetRuntimeCacheLineSize()
 	return static_cast<size_t>(std::max<s64>(sysctlbyname_T<s64>("hw.cachelinesize").value_or(0), 0));
 }
 
-#ifdef ARCH_ARM64
+#if defined(ARCH_ARM64) && !TARGET_OS_IPHONE
 
 static thread_local int s_code_write_depth = 0;
 
@@ -371,6 +400,23 @@ void HostSys::EndCodeWrite()
 }
 
 #endif // ARCH_ARM64
+
+#if TARGET_OS_IPHONE
+
+// iOS runs without fastmem or recompiler page protection, so guest code never faults on purpose.
+// Leave the task exception ports and signal handlers alone: debugger-attached JIT enablers
+// and the host app's crash reporter both depend on them.
+bool PageFaultHandler::Install(Error* error)
+{
+	return true;
+}
+
+bool PageFaultHandler::InstallSecondaryThread()
+{
+	return true;
+}
+
+#else
 
 #define USE_MACH_EXCEPTION_PORTS
 
@@ -640,3 +686,5 @@ bool PageFaultHandler::Install(Error* error)
 
 bool PageFaultHandler::InstallSecondaryThread() { return true; }
 #endif
+
+#endif // TARGET_OS_IPHONE

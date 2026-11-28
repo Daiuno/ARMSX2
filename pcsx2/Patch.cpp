@@ -27,6 +27,8 @@
 #include <span>
 #include <sstream>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Patch
@@ -97,7 +99,8 @@ namespace Patch
 	static bool PatchStringHasUnlabelledPatch(const std::string& pnach_data);
 	static void ExtractPatchInfo(std::vector<PatchInfo>* dst, const std::string& pnach_data, u32* num_unlabelled_patches);
 	static void ReloadEnabledLists();
-	static u32 EnablePatches(const std::vector<PatchGroup>* patches, const std::vector<std::string>& enable_list, const std::vector<std::string>* enable_immediately_list);
+	static u32 EnablePatches(const std::vector<PatchGroup>* patches, const std::vector<std::string>& enable_list, const std::vector<std::string>* enable_immediately_list, bool track_originals);
+	static void RestoreDisabledCheats();
 
 	template <typename EEMemory, typename IOPMemory>
 		requires std::is_base_of_v<MemoryInterface, EEMemory> &&
@@ -131,6 +134,20 @@ namespace Patch
 	static u32 s_cheats_counts = 0;
 
 	static std::vector<const PatchCommand*> s_active_patches;
+	// Parallel to s_active_patches. Non-empty only for cheat commands whose writes should be undone on disable.
+	static std::vector<std::string> s_active_patch_groups;
+	static std::string s_tracking_group;
+	static bool s_tracking_iop = false;
+
+	struct CheatOriginal
+	{
+		u32 address;
+		u32 size;
+		u64 value;
+		bool iop;
+	};
+	// First guest value written by each cheat group, so disabling that group can put it back.
+	static std::unordered_map<std::string, std::vector<CheatOriginal>> s_cheat_originals;
 	static std::vector<DynamicPatch> s_active_gamedb_dynamic_patches;
 	static std::vector<DynamicPatch> s_active_pnach_dynamic_patches;
 	static std::vector<std::string> s_enabled_cheats;
@@ -641,7 +658,7 @@ void Patch::ReloadEnabledLists()
 	}
 }
 
-u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vector<std::string>& enable_list, const std::vector<std::string>* enable_immediately_list)
+u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vector<std::string>& enable_list, const std::vector<std::string>* enable_immediately_list, bool track_originals)
 {
 	u32 count = 0;
 	for (const PatchGroup& p : *patches)
@@ -657,6 +674,7 @@ u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vect
 		// Indicate that a new group has started so that extended code state
 		// such as the skip counter can be reset.
 		s_active_patches.emplace_back(nullptr);
+		s_active_patch_groups.emplace_back();
 
 		for (const PatchCommand& ip : p.patches)
 		{
@@ -665,6 +683,7 @@ u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vect
 				DevCon.WriteLnFmt("  {}", ip.ToString());
 
 			s_active_patches.push_back(&ip);
+			s_active_patch_groups.emplace_back(track_originals ? p.name : std::string());
 		}
 
 		for (const DynamicPatch& dp : p.dpatches)
@@ -686,7 +705,7 @@ u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vect
 	{
 		// Don't pass pointers to patch objects themselves here just in case the
 		// patches are reloaded twice in a row before this event makes it.
-		Host::RunOnCPUThread([patches, enable_immediately_list]() {
+		Host::RunOnCPUThread([patches, enable_immediately_list, track_originals]() {
 			for (const PatchGroup& group : *patches)
 			{
 				const bool apply_immediately = std::find(
@@ -699,14 +718,17 @@ u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vect
 				EEMemoryInterface ee;
 				IOPMemoryInterface iop;
 				ExtendedState state;
+				s_tracking_group = track_originals ? group.name : std::string();
 
 				for (const PatchCommand& command : group.patches)
 				{
 					if (command.placetopatch != PPT_ON_LOAD_OR_WHEN_ENABLED)
 						continue;
 
+					s_tracking_iop = (command.cpu == CPU_IOP);
 					ApplyPatch(&command, ee, iop, state);
 				}
+				s_tracking_group.clear();
 			}
 		});
 	}
@@ -758,6 +780,62 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 	UpdateActivePatches(reload_enabled_list, verbose, verbose_if_changed, false);
 }
 
+void Patch::RestoreDisabledCheats()
+{
+	std::unordered_set<u64> kept;
+	if (EmuConfig.EnableCheats)
+	{
+		for (const std::string& name : s_enabled_cheats)
+		{
+			const auto group = s_cheat_originals.find(name);
+			if (group == s_cheat_originals.end())
+				continue;
+			for (const CheatOriginal& original : group->second)
+				kept.insert(static_cast<u64>(original.address) | (static_cast<u64>(original.size) << 32) | (original.iop ? (1ull << 48) : 0));
+		}
+	}
+
+	EEMemoryInterface ee;
+	IOPMemoryInterface iop;
+	for (auto group = s_cheat_originals.begin(); group != s_cheat_originals.end();)
+	{
+		const bool still_enabled = EmuConfig.EnableCheats &&
+								   std::find(s_enabled_cheats.begin(), s_enabled_cheats.end(), group->first) != s_enabled_cheats.end();
+		if (still_enabled)
+		{
+			++group;
+			continue;
+		}
+
+		for (const CheatOriginal& original : group->second)
+		{
+			const u64 key = static_cast<u64>(original.address) | (static_cast<u64>(original.size) << 32) | (original.iop ? (1ull << 48) : 0);
+			if (kept.find(key) != kept.end())
+				continue;
+
+			MemoryInterface& memory = original.iop ? static_cast<MemoryInterface&>(iop) : static_cast<MemoryInterface&>(ee);
+			switch (original.size)
+			{
+				case 1:
+					memory.Write8(original.address, static_cast<u8>(original.value));
+					break;
+				case 2:
+					memory.Write16(original.address, static_cast<u16>(original.value));
+					break;
+				case 4:
+					memory.Write32(original.address, static_cast<u32>(original.value));
+					break;
+				case 8:
+					memory.Write64(original.address, original.value);
+					break;
+				default:
+					break;
+			}
+		}
+		group = s_cheat_originals.erase(group);
+	}
+}
+
 void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool verbose_if_changed, bool apply_new_patches)
 {
 	if (reload_enabled_list)
@@ -765,6 +843,7 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 
 	const size_t prev_count = s_active_patches.size();
 	s_active_patches.clear();
+	s_active_patch_groups.clear();
 	s_override_aspect_ratio.reset();
 	s_override_interlace_mode.reset();
 	s_active_pnach_dynamic_patches.clear();
@@ -773,14 +852,14 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 	u32 gp_count = 0;
 	if (EmuConfig.EnablePatches)
 	{
-		gp_count = EnablePatches(&s_gamedb_patches, std::vector<std::string>(), nullptr);
+		gp_count = EnablePatches(&s_gamedb_patches, std::vector<std::string>(), nullptr, false);
 		s_gamedb_counts = gp_count;
 		if (gp_count > 0)
 			message.append(TRANSLATE_PLURAL_STR("Patch", "%n GameDB patches are active.", "OSD Message", gp_count));
 	}
 
 	const u32 p_count = EnablePatches(
-		&s_game_patches, s_enabled_patches, apply_new_patches ? &s_just_enabled_patches : nullptr);
+		&s_game_patches, s_enabled_patches, apply_new_patches ? &s_just_enabled_patches : nullptr, false);
 	s_patches_counts = p_count;
 	if (p_count > 0)
 		message.append_format("{}{}", message.empty() ? "" : "\n",
@@ -789,7 +868,7 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 	u32 c_count = 0;
 	if (EmuConfig.EnableCheats)
 		c_count = EnablePatches(
-			&s_cheat_patches, s_enabled_cheats, apply_new_patches ? &s_just_enabled_cheats : nullptr);
+			&s_cheat_patches, s_enabled_cheats, apply_new_patches ? &s_just_enabled_cheats : nullptr, true);
 	s_cheats_counts = c_count;
 	if (c_count > 0)
 		message.append_format("{}{}", message.empty() ? "" : "\n",
@@ -815,6 +894,9 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 
 	if ((!s_active_gamedb_dynamic_patches.empty() || !s_active_pnach_dynamic_patches.empty()) && Cpu)
 		Cpu->Reset();
+
+	// Continuous cheats stop being applied once they leave the active list, but the last write stays in RAM.
+	RestoreDisabledCheats();
 }
 
 void Patch::ApplyPatchSettingOverrides()
@@ -874,6 +956,9 @@ void Patch::UnloadPatches()
 	s_override_aspect_ratio = {};
 	s_patches_crc = 0;
 	s_active_patches = {};
+	s_active_patch_groups = {};
+	s_cheat_originals.clear();
+	s_tracking_group.clear();
 	s_active_pnach_dynamic_patches = {};
 	s_active_gamedb_dynamic_patches = {};
 	s_enabled_patches = {};
@@ -1123,19 +1208,24 @@ void Patch::ApplyPatches(
 {
 	ExtendedState state;
 
-	for (const PatchCommand* patch : patches)
+	for (size_t i = 0; i < patches.size(); ++i)
 	{
+		const PatchCommand* patch = patches[i];
 		if (!patch)
 		{
 			state = {};
+			s_tracking_group.clear();
 			continue;
 		}
 
 		if (patch->placetopatch != place)
 			continue;
 
+		s_tracking_group = (&patches == &s_active_patches && i < s_active_patch_groups.size()) ? s_active_patch_groups[i] : std::string();
+		s_tracking_iop = (patch->cpu == CPU_IOP);
 		ApplyPatch(patch, ee, iop, state);
 	}
+	s_tracking_group.clear();
 }
 
 void Patch::ApplyPatches(
@@ -1146,19 +1236,24 @@ void Patch::ApplyPatches(
 {
 	ExtendedState state;
 
-	for (const PatchCommand* patch : patches)
+	for (size_t i = 0; i < patches.size(); ++i)
 	{
+		const PatchCommand* patch = patches[i];
 		if (!patch)
 		{
 			state = {};
+			s_tracking_group.clear();
 			continue;
 		}
 
 		if (patch->placetopatch != place)
 			continue;
 
+		s_tracking_group = (&patches == &s_active_patches && i < s_active_patch_groups.size()) ? s_active_patch_groups[i] : std::string();
+		s_tracking_iop = (patch->cpu == CPU_IOP);
 		ApplyPatch(patch, ee, iop, state);
 	}
+	s_tracking_group.clear();
 }
 
 u32 Patch::GetActiveGameDBPatchesCount()
@@ -1200,6 +1295,106 @@ void Patch::LoadDynamicPatches(const std::vector<DynamicPatch>& patches)
 		s_active_gamedb_dynamic_patches.push_back(it);
 }
 
+namespace Patch
+{
+	template <typename Memory>
+	static void RememberCheatWrite(Memory& memory, u32 address, u32 size)
+	{
+		if (s_tracking_group.empty() || size == 0 || size > 8)
+			return;
+
+		std::vector<CheatOriginal>& saved = s_cheat_originals[s_tracking_group];
+		for (const CheatOriginal& existing : saved)
+		{
+			if (existing.address == address && existing.size == size && existing.iop == s_tracking_iop)
+				return;
+		}
+
+		bool valid = false;
+		CheatOriginal original{};
+		original.address = address;
+		original.size = size;
+		original.iop = s_tracking_iop;
+		switch (size)
+		{
+			case 1:
+				original.value = memory.Read8(address, &valid);
+				break;
+			case 2:
+				original.value = memory.Read16(address, &valid);
+				break;
+			case 4:
+				original.value = memory.Read32(address, &valid);
+				break;
+			case 8:
+				original.value = memory.Read64(address, &valid);
+				break;
+			default:
+				return;
+		}
+		if (!valid)
+			return;
+		saved.push_back(original);
+	}
+
+	template <typename Memory>
+	static bool TrackWrite8(Memory& memory, u32 address, u8 value)
+	{
+		RememberCheatWrite(memory, address, 1);
+		return memory.Write8(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackWrite16(Memory& memory, u32 address, u16 value)
+	{
+		RememberCheatWrite(memory, address, 2);
+		return memory.Write16(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackWrite32(Memory& memory, u32 address, u32 value)
+	{
+		RememberCheatWrite(memory, address, 4);
+		return memory.Write32(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackIdempotentWrite8(Memory& memory, u32 address, u8 value)
+	{
+		RememberCheatWrite(memory, address, 1);
+		return memory.IdempotentWrite8(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackIdempotentWrite16(Memory& memory, u32 address, u16 value)
+	{
+		RememberCheatWrite(memory, address, 2);
+		return memory.IdempotentWrite16(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackIdempotentWrite32(Memory& memory, u32 address, u32 value)
+	{
+		RememberCheatWrite(memory, address, 4);
+		return memory.IdempotentWrite32(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackIdempotentWrite64(Memory& memory, u32 address, u64 value)
+	{
+		RememberCheatWrite(memory, address, 8);
+		return memory.IdempotentWrite64(address, value);
+	}
+
+	template <typename Memory>
+	static bool TrackIdempotentWriteBytes(Memory& memory, u32 address, void* data, u32 size)
+	{
+		for (u32 i = 0; i < size; ++i)
+			RememberCheatWrite(memory, address + i, 1);
+		return memory.IdempotentWriteBytes(address, data, size);
+	}
+} // namespace Patch
+
 template <typename Memory>
 	requires std::is_base_of_v<MemoryInterface, Memory>
 void Patch::writeCheat(Memory& memory, ExtendedState& state)
@@ -1207,13 +1402,13 @@ void Patch::writeCheat(Memory& memory, ExtendedState& state)
 	switch (state.last_type)
 	{
 		case 0x0:
-			memory.IdempotentWrite8(state.prev_cheat_addr, state.iteration_increment & 0xFF);
+			TrackIdempotentWrite8(memory, state.prev_cheat_addr, state.iteration_increment & 0xFF);
 			break;
 		case 0x1:
-			memory.IdempotentWrite16(state.prev_cheat_addr, state.iteration_increment & 0xFFFF);
+			TrackIdempotentWrite16(memory, state.prev_cheat_addr, state.iteration_increment & 0xFFFF);
 			break;
 		case 0x2:
-			memory.IdempotentWrite32(state.prev_cheat_addr, state.iteration_increment);
+			TrackIdempotentWrite32(memory, state.prev_cheat_addr, state.iteration_increment);
 			break;
 		default:
 			break;
@@ -1234,7 +1429,7 @@ void Patch::handle_extended_t(const PatchCommand* p, Memory& memory, ExtendedSta
 			case 0x3040: // vvvvvvvv 00000000 Inc
 			{
 				u32 mem = memory.Read32(state.prev_cheat_addr);
-				memory.Write32(state.prev_cheat_addr, mem + (p->addr));
+				TrackWrite32(memory, state.prev_cheat_addr, mem + (p->addr));
 				state.prev_cheat_type = 0;
 				break;
 			}
@@ -1242,7 +1437,7 @@ void Patch::handle_extended_t(const PatchCommand* p, Memory& memory, ExtendedSta
 			case 0x3050: // vvvvvvvv 00000000 Dec
 			{
 				u32 mem = memory.Read32(state.prev_cheat_addr);
-				memory.Write32(state.prev_cheat_addr, mem - (p->addr));
+				TrackWrite32(memory, state.prev_cheat_addr, mem - (p->addr));
 				state.prev_cheat_type = 0;
 				break;
 			}
@@ -1250,7 +1445,7 @@ void Patch::handle_extended_t(const PatchCommand* p, Memory& memory, ExtendedSta
 			case 0x4000: // vvvvvvvv iiiiiiii
 				for (u32 i = 0; i < state.iteration_count; i++)
 				{
-					memory.IdempotentWrite32((u32)(state.prev_cheat_addr + (i * state.iteration_increment)), (u32)(p->addr + ((u32)p->data * i)));
+					TrackIdempotentWrite32(memory, (u32)(state.prev_cheat_addr + (i * state.iteration_increment)), (u32)(p->addr + ((u32)p->data * i)));
 				}
 				state.prev_cheat_type = 0;
 				break;
@@ -1259,7 +1454,7 @@ void Patch::handle_extended_t(const PatchCommand* p, Memory& memory, ExtendedSta
 				for (u32 i = 0; i < state.iteration_count; i++)
 				{
 					u8 mem = memory.Read8(state.prev_cheat_addr + i);
-					memory.IdempotentWrite8((p->addr + i) & 0x0FFFFFFF, mem);
+					TrackIdempotentWrite8(memory, (p->addr + i) & 0x0FFFFFFF, mem);
 				}
 				state.prev_cheat_type = 0;
 				break;
@@ -1346,41 +1541,41 @@ void Patch::handle_extended_t(const PatchCommand* p, Memory& memory, ExtendedSta
 			default:
 				if ((p->addr & 0xF0000000) == 0x00000000) // 0aaaaaaa 0000000vv
 				{
-					memory.IdempotentWrite8(p->addr & 0x0FFFFFFF, (u8)p->data & 0x000000FF);
+					TrackIdempotentWrite8(memory, p->addr & 0x0FFFFFFF, (u8)p->data & 0x000000FF);
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xF0000000) == 0x10000000) // 1aaaaaaa 0000vvvv
 				{
-					memory.IdempotentWrite16(p->addr & 0x0FFFFFFF, (u16)p->data & 0x0000FFFF);
+					TrackIdempotentWrite16(memory, p->addr & 0x0FFFFFFF, (u16)p->data & 0x0000FFFF);
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xF0000000) == 0x20000000) // 2aaaaaaa vvvvvvvv
 				{
-					memory.IdempotentWrite32(p->addr & 0x0FFFFFFF, (u32)p->data);
+					TrackIdempotentWrite32(memory, p->addr & 0x0FFFFFFF, (u32)p->data);
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xFFFF0000) == 0x30000000) // 300000vv 0aaaaaaa Inc
 				{
 					u8 mem = memory.Read8((u32)p->data);
-					memory.Write8((u32)p->data, mem + (p->addr & 0x000000FF));
+					TrackWrite8(memory, (u32)p->data, mem + (p->addr & 0x000000FF));
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xFFFF0000) == 0x30100000) // 301000vv 0aaaaaaa Dec
 				{
 					u8 mem = memory.Read8((u32)p->data);
-					memory.Write8((u32)p->data, mem - (p->addr & 0x000000FF));
+					TrackWrite8(memory, (u32)p->data, mem - (p->addr & 0x000000FF));
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xFFFF0000) == 0x30200000) // 3020vvvv 0aaaaaaa Inc
 				{
 					u16 mem = memory.Read16((u32)p->data);
-					memory.Write16((u32)p->data, mem + (p->addr & 0x0000FFFF));
+					TrackWrite16(memory, (u32)p->data, mem + (p->addr & 0x0000FFFF));
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xFFFF0000) == 0x30300000) // 3030vvvv 0aaaaaaa Dec
 				{
 					u16 mem = memory.Read16((u32)p->data);
-					memory.Write16((u32)p->data, mem - (p->addr & 0x0000FFFF));
+					TrackWrite16(memory, (u32)p->data, mem - (p->addr & 0x0000FFFF));
 					state.prev_cheat_type = 0;
 				}
 				else if ((p->addr & 0xFFFF0000) == 0x30400000) // 30400000 0aaaaaaa Inc + Another line
@@ -1418,32 +1613,32 @@ void Patch::handle_extended_t(const PatchCommand* p, Memory& memory, ExtendedSta
 					if ((p->data & 0x00F00000) == 0x00000000) // 7aaaaaaa 000000vv
 					{
 						u8 mem = memory.Read8((u32)p->addr & 0x0FFFFFFF);
-						memory.Write8((u32)p->addr & 0x0FFFFFFF, (u8)(mem | (p->data & 0x000000FF)));
+						TrackWrite8(memory, (u32)p->addr & 0x0FFFFFFF, (u8)(mem | (p->data & 0x000000FF)));
 					}
 					else if ((p->data & 0x00F00000) == 0x00100000) // 7aaaaaaa 0010vvvv
 					{
 						u16 mem = memory.Read16((u32)p->addr & 0x0FFFFFFF);
-						memory.Write16((u32)p->addr & 0x0FFFFFFF, (u16)(mem | (p->data & 0x0000FFFF)));
+						TrackWrite16(memory, (u32)p->addr & 0x0FFFFFFF, (u16)(mem | (p->data & 0x0000FFFF)));
 					}
 					else if ((p->data & 0x00F00000) == 0x00200000) // 7aaaaaaa 002000vv
 					{
 						u8 mem = memory.Read8((u32)p->addr & 0x0FFFFFFF);
-						memory.Write8((u32)p->addr & 0x0FFFFFFF, (u8)(mem & (p->data & 0x000000FF)));
+						TrackWrite8(memory, (u32)p->addr & 0x0FFFFFFF, (u8)(mem & (p->data & 0x000000FF)));
 					}
 					else if ((p->data & 0x00F00000) == 0x00300000) // 7aaaaaaa 0030vvvv
 					{
 						u16 mem = memory.Read16((u32)p->addr & 0x0FFFFFFF);
-						memory.Write16((u32)p->addr & 0x0FFFFFFF, (u16)(mem & (p->data & 0x0000FFFF)));
+						TrackWrite16(memory, (u32)p->addr & 0x0FFFFFFF, (u16)(mem & (p->data & 0x0000FFFF)));
 					}
 					else if ((p->data & 0x00F00000) == 0x00400000) // 7aaaaaaa 004000vv
 					{
 						u8 mem = memory.Read8((u32)p->addr & 0x0FFFFFFF);
-						memory.Write8((u32)p->addr & 0x0FFFFFFF, (u8)(mem ^ (p->data & 0x000000FF)));
+						TrackWrite8(memory, (u32)p->addr & 0x0FFFFFFF, (u8)(mem ^ (p->data & 0x000000FF)));
 					}
 					else if ((p->data & 0x00F00000) == 0x00500000) // 7aaaaaaa 0050vvvv
 					{
 						u16 mem = memory.Read16((u32)p->addr & 0x0FFFFFFF);
-						memory.Write16((u32)p->addr & 0x0FFFFFFF, (u16)(mem ^ (p->data & 0x0000FFFF)));
+						TrackWrite16(memory, (u32)p->addr & 0x0FFFFFFF, (u16)(mem ^ (p->data & 0x0000FFFF)));
 					}
 				}
 				else if ((p->addr & 0xF0000000) == 0xD0000000 || (p->addr & 0xF0000000) == 0xE0000000)
@@ -1717,22 +1912,22 @@ void Patch::ApplyPatch(const PatchCommand* p, EEMemory& ee, IOPMemory& iop, Exte
 			{
 				case BYTE_T:
 				{
-					ee.IdempotentWrite8(p->addr, static_cast<u8>(p->data));
+					TrackIdempotentWrite8(ee, p->addr, static_cast<u8>(p->data));
 					break;
 				}
 				case SHORT_T:
 				{
-					ee.IdempotentWrite16(p->addr, static_cast<u16>(p->data));
+					TrackIdempotentWrite16(ee, p->addr, static_cast<u16>(p->data));
 					break;
 				}
 				case WORD_T:
 				{
-					ee.IdempotentWrite32(p->addr, static_cast<u32>(p->data));
+					TrackIdempotentWrite32(ee, p->addr, static_cast<u32>(p->data));
 					break;
 				}
 				case DOUBLE_T:
 				{
-					ee.IdempotentWrite64(p->addr, p->data);
+					TrackIdempotentWrite64(ee, p->addr, p->data);
 					break;
 				}
 				case EXTENDED_T:
@@ -1743,25 +1938,25 @@ void Patch::ApplyPatch(const PatchCommand* p, EEMemory& ee, IOPMemory& iop, Exte
 				case SHORT_BE_T:
 				{
 					u16 value = ByteSwap(static_cast<u16>(p->data));
-					ee.IdempotentWrite16(p->addr, value);
+					TrackIdempotentWrite16(ee, p->addr, value);
 					break;
 				}
 				case WORD_BE_T:
 				{
 					u32 value = ByteSwap(static_cast<u32>(p->data));
-					ee.IdempotentWrite32(p->addr, value);
+					TrackIdempotentWrite32(ee, p->addr, value);
 					break;
 				}
 				case DOUBLE_BE_T:
 				{
 					u64 value = ByteSwap(p->data);
-					ee.IdempotentWrite64(p->addr, value);
+					TrackIdempotentWrite64(ee, p->addr, value);
 					break;
 				}
 				case BYTES_T:
 				{
 					// We compare before writing so the rec doesn't get upset and invalidate when there's no change.
-					ee.IdempotentWriteBytes(p->addr, p->data_ptr.get(), static_cast<u32>(p->data));
+					TrackIdempotentWriteBytes(ee, p->addr, p->data_ptr.get(), static_cast<u32>(p->data));
 					break;
 				}
 				default:
@@ -1777,22 +1972,22 @@ void Patch::ApplyPatch(const PatchCommand* p, EEMemory& ee, IOPMemory& iop, Exte
 			{
 				case BYTE_T:
 				{
-					iop.IdempotentWrite(p->addr, static_cast<u8>(p->data));
+					TrackIdempotentWrite8(iop, p->addr, static_cast<u8>(p->data));
 					break;
 				}
 				case SHORT_T:
 				{
-					iop.IdempotentWrite16(p->addr, static_cast<u16>(p->data));
+					TrackIdempotentWrite16(iop, p->addr, static_cast<u16>(p->data));
 					break;
 				}
 				case WORD_T:
 				{
-					iop.IdempotentWrite32(p->addr, static_cast<u32>(p->data));
+					TrackIdempotentWrite32(iop, p->addr, static_cast<u32>(p->data));
 					break;
 				}
 				case BYTES_T:
 				{
-					iop.IdempotentWriteBytes(p->addr, p->data_ptr.get(), static_cast<u32>(p->data));
+					TrackIdempotentWriteBytes(iop, p->addr, p->data_ptr.get(), static_cast<u32>(p->data));
 					break;
 				}
 				default:

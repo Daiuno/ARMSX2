@@ -98,7 +98,8 @@ namespace HostSys
 	extern void DestroySharedMemory(void* ptr);
 
 	/// JIT write protect for Apple Silicon. Needs to be called prior to writing to any RWX pages.
-#if !defined(__APPLE__) || !defined(ARCH_ARM64)
+	/// iOS has no per-thread MAP_JIT toggling; its JIT path writes through a separate RW alias instead.
+#if !defined(__APPLE__) || !defined(ARCH_ARM64) || defined(PCSX2_IOS)
 	// clang-format -off
 	[[maybe_unused]] __fi static void BeginCodeWrite() {}
 	[[maybe_unused]] __fi static void EndCodeWrite() {}
@@ -114,6 +115,13 @@ namespace HostSys
 	[[maybe_unused]] __fi static void FlushInstructionCache(void* address, u32 size) {}
 #else
 	void FlushInstructionCache(void* address, u32 size);
+#endif
+
+#ifdef PCSX2_IOS
+	/// Whether the process may create executable pages (a debugger-backed JIT enabler is attached).
+	/// Set by the iOS frontend before the VM starts; when false every executable request is downgraded to RW.
+	void SetJITAvailable(bool available);
+	bool IsJITAvailable();
 #endif
 
 	/// Returns the size of pages for the current host.

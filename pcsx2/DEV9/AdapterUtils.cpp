@@ -27,7 +27,9 @@
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <sys/sockio.h>
+#ifndef PCSX2_IOS
 #include <net/route.h>
+#endif
 #include <net/if_var.h>
 #endif
 #endif
@@ -436,7 +438,7 @@ std::vector<IP_Address> AdapterUtils::GetGateways(const Adapter* adapter)
 	}
 	return collection;
 }
-#elif defined(__FreeBSD__) || defined(__APPLE__)
+#elif defined(__FreeBSD__) || (defined(__APPLE__) && !defined(PCSX2_IOS))
 std::vector<IP_Address> AdapterUtils::GetGateways(const Adapter* adapter)
 {
 	if (adapter == nullptr)
@@ -518,7 +520,8 @@ std::vector<IP_Address> AdapterUtils::GetGateways(const Adapter* adapter)
 	return collection;
 }
 #else
-std::vector<IP_Address> AdapterUtils::GetGateways(Adapter* adapter)
+// iOS has no public routing socket API (net/route.h).
+std::vector<IP_Address> AdapterUtils::GetGateways(const Adapter* adapter)
 {
 	Console.Error("DEV9: Unsupported OS, can't find Gateway");
 	return {};

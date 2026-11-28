@@ -14,7 +14,9 @@
 #include <sys/sysctl.h>
 #include <sys/socket.h>
 #include <net/if.h>
+#ifndef PCSX2_IOS
 #include <net/route.h>
+#endif
 #endif
 #endif
 

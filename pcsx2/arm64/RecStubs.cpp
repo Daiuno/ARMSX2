@@ -4,7 +4,11 @@
 #include "common/Console.h"
 #include "MTVU.h"
 #include "SaveState.h"
+#include "VUThreaded.h"
 #include "vtlb.h"
+
+#include <array>
+#include <cstring>
 
 #include "common/Assertions.h"
 
@@ -18,13 +22,15 @@ bool SaveStateBase::vuJITFreeze()
 	if(IsSaving())
 		vu1Thread.WaitVU();
 
-	Console.Warning("recompiler state is stubbed in arm64!");
-
-	// HACK!!
-
-	// size of microRegInfo structure
-	std::array<u8,96> empty_data{};
-	Freeze(empty_data);
-	Freeze(empty_data);
-	return true;
+	// Same layout as microVU: VU0 then VU1 last pipeline state (microRegInfo, 96 bytes each).
+	std::array<u8,96> vu0_state{};
+	std::array<u8,96> vu1_state{};
+	void* lp_state = VUThreaded::GetLPState();
+	if (IsSaving() && lp_state)
+		std::memcpy(vu1_state.data(), lp_state, vu1_state.size());
+	Freeze(vu0_state);
+	Freeze(vu1_state);
+	if (IsLoading() && lp_state)
+		std::memcpy(lp_state, vu1_state.data(), vu1_state.size());
+	return IsOkay();
 }

@@ -1335,8 +1335,14 @@ bool vtlb_Core_Alloc()
 	s_fastmem_area = SharedMemoryMappingArea::Create(FASTMEM_AREA_SIZE);
 	if (!s_fastmem_area)
 	{
+#ifdef PCSX2_IOS
+		// Only the EE recompiler consumes fastmem; the interpreter runs fine without the 4GB reservation.
+		Console.Warning("Failed to reserve fastmem area, continuing without fastmem.");
+		return PageFaultHandler::Install();
+#else
 		Host::ReportErrorAsync("Error", "Failed to allocate fastmem area");
 		return false;
+#endif
 	}
 
 	s_fastmem_virtual_mapping.resize(FASTMEM_PAGE_COUNT, NO_FASTMEM_MAPPING);

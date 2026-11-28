@@ -19,10 +19,31 @@
 #include <ucontext.h>
 #endif
 
+#ifdef PCSX2_IOS
+#include <atomic>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#endif
+
 #include "fmt/format.h"
 
 #if defined(__FreeBSD__)
 #include "cpuinfo.h"
+#endif
+
+#ifdef PCSX2_IOS
+static std::atomic_bool s_jit_available{false};
+
+void HostSys::SetJITAvailable(bool available)
+{
+	s_jit_available.store(available, std::memory_order_release);
+}
+
+bool HostSys::IsJITAvailable()
+{
+	return s_jit_available.load(std::memory_order_acquire);
+}
 #endif
 
 static __ri uint LinuxProt(const PageProtectionMode& mode)
@@ -35,6 +56,12 @@ static __ri uint LinuxProt(const PageProtectionMode& mode)
 		lnxmode |= PROT_READ;
 	if (mode.CanExecute())
 		lnxmode |= PROT_EXEC | PROT_READ;
+
+#ifdef PCSX2_IOS
+	// Code signing rejects PROT_EXEC without a JIT enabler; such pages stay plain data.
+	if ((lnxmode & PROT_EXEC) && !HostSys::IsJITAvailable())
+		lnxmode = (lnxmode & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
+#endif
 
 	return lnxmode;
 }
@@ -60,6 +87,34 @@ std::string HostSys::GetFileMappingName(const char* prefix)
 	return fmt::format("{}_{}", prefix, pid);
 #endif
 }
+
+#ifdef PCSX2_IOS
+
+// The iOS sandbox denies shm_open, so back shared memory with a named mach memory entry and
+// alias it with vm_map. The returned handle is the entry's send right.
+void* HostSys::CreateSharedMemory(const char* name, size_t size)
+{
+	memory_object_size_t entry_size = size;
+	mach_port_t port = MACH_PORT_NULL;
+	const kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &entry_size, 0,
+		MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &port, MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS || entry_size < size)
+	{
+		std::fprintf(stderr, "mach_make_memory_entry_64(%zu) failed: %d\n", size, kr);
+		if (port != MACH_PORT_NULL)
+			mach_port_deallocate(mach_task_self(), port);
+		return nullptr;
+	}
+
+	return reinterpret_cast<void*>(static_cast<uintptr_t>(port));
+}
+
+void HostSys::DestroySharedMemory(void* ptr)
+{
+	mach_port_deallocate(mach_task_self(), static_cast<mach_port_t>(reinterpret_cast<uintptr_t>(ptr)));
+}
+
+#else
 
 void* HostSys::CreateSharedMemory(const char* name, size_t size)
 {
@@ -87,6 +142,8 @@ void HostSys::DestroySharedMemory(void* ptr)
 {
 	close(static_cast<int>(reinterpret_cast<intptr_t>(ptr)));
 }
+
+#endif // PCSX2_IOS
 
 #ifndef __APPLE__
 
@@ -158,7 +215,8 @@ std::unique_ptr<SharedMemoryMappingArea> SharedMemoryMappingArea::Create(size_t 
 	pxAssertRel(Common::IsAlignedPow2(size, __pagesize), "Size is page aligned");
 
 	uint flags = MAP_ANONYMOUS | MAP_PRIVATE;
-#ifdef __APPLE__
+	// iOS forbids MAP_JIT without dynamic-codesigning; debugger-backed JIT uses plain RWX instead.
+#if defined(__APPLE__) && !defined(PCSX2_IOS)
 	if (jit)
 		flags |= MAP_JIT;
 #endif
@@ -176,11 +234,27 @@ u8* SharedMemoryMappingArea::Map(void* file_handle, size_t file_offset, void* ma
 	const uint lnxmode = LinuxProt(mode);
 	if (file_handle)
 	{
+#ifdef PCSX2_IOS
+		vm_prot_t prot = VM_PROT_NONE;
+		if (lnxmode & PROT_READ)
+			prot |= VM_PROT_READ;
+		if (lnxmode & PROT_WRITE)
+			prot |= VM_PROT_WRITE;
+
+		// VM_FLAGS_OVERWRITE replaces the reservation in place, like MAP_FIXED below.
+		vm_address_t addr = reinterpret_cast<vm_address_t>(map_base);
+		const kern_return_t kr = vm_map(mach_task_self(), &addr, map_size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+			static_cast<mach_port_t>(reinterpret_cast<uintptr_t>(file_handle)), static_cast<vm_offset_t>(file_offset),
+			FALSE, prot, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+		if (kr != KERN_SUCCESS)
+			return nullptr;
+#else
 		const int fd = static_cast<int>(reinterpret_cast<intptr_t>(file_handle));
 		// MAP_FIXED is okay here, since we've reserved the entire region, and *want* to overwrite the mapping.
 		void* const ptr = mmap(map_base, map_size, lnxmode, MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(file_offset));
 		if (ptr == MAP_FAILED)
 			return nullptr;
+#endif
 	}
 	else
 	{
@@ -210,7 +284,11 @@ bool SharedMemoryMappingArea::Unmap(void* map_base, size_t map_size, bool is_fil
 
 void HostSys::FlushInstructionCache(void* address, u32 size)
 {
+#ifdef PCSX2_IOS
+	sys_icache_invalidate(address, size);
+#else
 	__builtin___clear_cache(reinterpret_cast<char*>(address), reinterpret_cast<char*>(address) + size);
+#endif
 }
 
 #endif

@@ -7,6 +7,16 @@
 
 #include <cfenv>
 
+// Only the CPU thread steps VU0 and reads this counter.
+static u64 s_vu0_steps = 0;
+
+u64 VU0InterpConsumeSteps()
+{
+	const u64 steps = s_vu0_steps;
+	s_vu0_steps = 0;
+	return steps;
+}
+
 extern void _vuFlushAll(VURegs* VU);
 
 static void _vu0ExecUpper(VURegs* VU, u32* ptr)
@@ -24,6 +34,45 @@ static void _vu0ExecLower(VURegs* VU, u32* ptr)
 }
 
 int vu0branch = 0;
+
+namespace
+{
+	/// Register usage of one micro instruction pair; it depends only on the instruction words.
+	struct VU0DecodedPair
+	{
+		u64 raw;
+		bool valid;
+		_VURegsNum uregs;
+		_VURegsNum lregs;
+	};
+
+	VU0DecodedPair s_vu0_decoded[VU0_PROGSIZE / 8];
+} // namespace
+
+/// Fills uregs/lregs like the upstream analysis calls, reusing the cached result while the pair is unchanged.
+static __fi void _vu0AnalyzePair(VURegs* VU, const u32* ptr, _VURegsNum& uregs, _VURegsNum& lregs)
+{
+	VU0DecodedPair& d = s_vu0_decoded[(VU->VI[REG_TPC].UL >> 3) & (std::size(s_vu0_decoded) - 1)];
+	u64 raw;
+	std::memcpy(&raw, ptr, sizeof(raw));
+	if (!d.valid || d.raw != raw) [[unlikely]]
+	{
+		std::memset(&d.uregs, 0, sizeof(d.uregs));
+		std::memset(&d.lregs, 0, sizeof(d.lregs));
+		VU->code = ptr[1];
+		VU0regs_UPPER_OPCODE[VU->code & 0x3f](&d.uregs);
+		if (!(ptr[1] & 0x80000000))
+		{
+			VU->code = ptr[0];
+			VU0regs_LOWER_OPCODE[VU->code >> 25](&d.lregs);
+		}
+		d.raw = raw;
+		d.valid = true;
+	}
+	uregs = d.uregs;
+	lregs = d.lregs;
+}
+
 static void _vu0Exec(VURegs* VU)
 {
 	_VURegsNum lregs;
@@ -31,6 +80,11 @@ static void _vu0Exec(VURegs* VU)
 	u32* ptr;
 
 	ptr = (u32*)&VU->Micro[VU->VI[REG_TPC].UL];
+
+	const bool cached = EmuConfig.Cpu.Recompiler.EnableEEOpt;
+	if (cached)
+		_vu0AnalyzePair(VU, ptr, uregs, lregs);
+
 	VU->VI[REG_TPC].UL += 8;
 
 	if (ptr[1] & 0x40000000) // E flag
@@ -62,7 +116,8 @@ static void _vu0Exec(VURegs* VU)
 	}
 
 	VU->code = ptr[1];
-	VU0regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
+	if (!cached)
+		VU0regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
 
 	u64 cyclesBeforeOp = VU0.cycle - 1;
 
@@ -79,7 +134,8 @@ static void _vu0Exec(VURegs* VU)
 		_vu0ExecUpper(VU, ptr);
 
 		VU->VI[REG_I].UL = ptr[0];
-		memset(&lregs, 0, sizeof(lregs));
+		if (!cached)
+			memset(&lregs, 0, sizeof(lregs));
 	}
 	else
 	{
@@ -92,8 +148,11 @@ static void _vu0Exec(VURegs* VU)
 		int discard = 0;
 
 		VU->code = ptr[0];
-		lregs.cycles = 0;
-		VU0regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+		if (!cached)
+		{
+			lregs.cycles = 0;
+			VU0regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+		}
 		_vuTestLowerStalls(VU, &lregs);
 
 		_vuTestPipes(VU);
@@ -243,6 +302,7 @@ void InterpVU0::SetStartPC(u32 startPC)
 
 void InterpVU0::Step()
 {
+	s_vu0_steps++;
 	vu0Exec(&VU0);
 }
 

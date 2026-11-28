@@ -24,12 +24,13 @@ if(WIN32)
 		src/connection_win.cpp
 		src/discord_register_win.cpp
 	)
-elseif(APPLE)
+elseif(APPLE AND NOT IOS)
 	target_sources(discord-rpc PRIVATE
 		src/connection_unix.cpp
 		src/discord_register_osx.m
 	)
 elseif(UNIX)
+	# iOS has no AppKit; Discord presence is never enabled there, the POSIX variant just links.
 	target_sources(discord-rpc PRIVATE
 		src/connection_unix.cpp
 		src/discord_register_linux.cpp

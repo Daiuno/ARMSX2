@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #pragma once
+#ifdef PCSX2_IOS
+// No libpcap on iOS; pcsx2-ios stubs PCAPAdapter so the PCAP modes report no adapters.
+typedef struct pcap pcap_t;
+#else
 #include "pcap.h"
+#endif
 #include "net.h"
 #include "PacketReader/MAC_Address.h"
 

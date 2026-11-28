@@ -10,6 +10,13 @@
 
 static id<MTLLibrary> loadMainLibrary(id<MTLDevice> dev, NSString* name)
 {
+#if TARGET_OS_IPHONE
+	// The host app bundle may ship unrelated metallibs, so only look inside our own resources.
+	std::string sspath = Path::Combine(EmuFolders::Resources, std::string([name UTF8String]) + ".metallib");
+	NSString* path = [[[NSString alloc] initWithBytes:sspath.data() length:sspath.length() encoding:NSUTF8StringEncoding] autorelease];
+	if (![[NSFileManager defaultManager] fileExistsAtPath:path])
+		return nullptr;
+#else
 	NSString* path = [[NSBundle mainBundle] pathForResource:name ofType:@"metallib"];
 	if (!path)
 	{
@@ -17,6 +24,7 @@ static id<MTLLibrary> loadMainLibrary(id<MTLDevice> dev, NSString* name)
 		std::string sspath = Path::Combine(EmuFolders::Resources, ssname);
 		path = [[NSString alloc] initWithBytes:sspath.data() length:sspath.length() encoding:NSUTF8StringEncoding];
 	}
+#endif
 	return path ? [dev newLibraryWithFile:path error:nullptr] : nullptr;
 }
 
@@ -246,8 +254,10 @@ u32 GSMTLDevice::GetMaxTextureSize(id<MTLDevice> dev)
 		if ([dev supportsFamily:MTLGPUFamilyApple3])
 			return 16384;
 	}
+#if TARGET_OS_OSX
 	if ([dev supportsFeatureSet:MTLFeatureSet_macOS_GPUFamily1_v1])
 		return 16384;
+#endif
 	return 8192;
 }
 

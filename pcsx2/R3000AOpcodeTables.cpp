@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "R3000A.h"
+#include "Config.h"
+#include "IopDma.h"
 #include "IopGte.h"
 #include "IopMem.h"
 
@@ -161,7 +163,10 @@ void psxRFE() {
 //	Console.WriteLn("RFE\n");
 	psxRegs.CP0.n.Status = (psxRegs.CP0.n.Status & 0xfffffff0) |
 						  ((psxRegs.CP0.n.Status & 0x3c) >> 2);
-//	Log=0;
+
+	// Raise interrupts that were pending while masked, matching the IOP recompiler (rpsxRFE).
+	if (EmuConfig.Cpu.Recompiler.EnableEEOpt)
+		iopTestIntc();
 }
 
 /*********************************************************

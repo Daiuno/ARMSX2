@@ -113,9 +113,13 @@ public:
 	void SetStartPC(u32 startPC) override;
 	void Step() override;
 	void Execute(u32 cycles) override;
-	void Clear(u32 addr, u32 size) override {}
+	void Clear(u32 addr, u32 size) override;
 	void ResumeXGkick() override {}
 };
+
+/// Microprogram steps since the previous call. VU1 may run on the MTVU thread.
+u64 VU0InterpConsumeSteps();
+u64 VU1InterpConsumeSteps();
 
 // --------------------------------------------------------------------------------------
 //  recMicroVU0 / recMicroVU1

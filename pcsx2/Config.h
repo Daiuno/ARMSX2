@@ -656,6 +656,10 @@ struct Pcsx2Config
 			EnableFastmem : 1;
 		bool
 			PauseOnTLBMiss : 1;
+		bool
+			EnableEEOpt : 1; // Block-caching EE/VU interpreter fast paths (JIT-less hosts).
+		bool
+			EnableVUExactPipeline : 1; // Use the step interpreter for VU1 instead of the threaded block engine.
 		BITFIELD_END
 
 		RecompilerOptions();
@@ -1136,6 +1140,8 @@ struct Pcsx2Config
 		static constexpr s8 MIN_EE_CYCLE_RATE = -3;
 		static constexpr s8 MAX_EE_CYCLE_RATE = 3;
 		static constexpr u8 MAX_EE_CYCLE_SKIP = 3;
+		static constexpr u8 MIN_EE_CYCLE_PERCENT = 25;
+		static constexpr u8 MAX_EE_CYCLE_PERCENT = 100;
 
 		BITFIELD32()
 		bool
@@ -1149,6 +1155,7 @@ struct Pcsx2Config
 
 		s8 EECycleRate; // EE cycle rate selector (1.0, 1.5, 2.0)
 		u8 EECycleSkip; // EE Cycle skip factor (0, 1, 2, or 3)
+		u8 EECyclePercent; // Interpreter EE clock as a percentage of nominal (100 = unchanged)
 
 		SpeedhackOptions();
 		void LoadSave(SettingsWrapper& conf);
@@ -1502,8 +1509,9 @@ namespace EmuFolders
 #define REC_VU1 (EmuConfig.Cpu.Recompiler.EnableVU1)
 #define THREAD_VU1 (REC_VU1 && EmuConfig.Speedhacks.vuThread)
 #else
-#define THREAD_VU1 false
 #define REC_VU1 false
+// The VU1 interpreter is MTVU-aware only together with the JIT-less fast paths.
+#define THREAD_VU1 (EmuConfig.Cpu.Recompiler.EnableEEOpt && EmuConfig.Speedhacks.vuThread)
 #endif
 #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
 #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)

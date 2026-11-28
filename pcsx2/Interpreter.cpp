@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "R5900FastInterp.h"
 #include "R5900OpcodeTables.h"
 #include "VMManager.h"
 #include "Elfheader.h"
@@ -18,7 +19,7 @@ using namespace R5900;		// for OPCODE and OpcodeImpl
 extern int vu0branch, vu1branch;
 
 static int branch2 = 0;
-static u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count
+u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count, shared with R5900FastInterp
 static std::string disOut;
 static bool intExitExecution = false;
 static fastjmp_buf intJmpBuf;
@@ -30,9 +31,14 @@ void intUpdateCPUCycles()
 {
 	const bool lowcycles = (cpuBlockCycles <= 40);
 	const s8 cyclerate = EmuConfig.Speedhacks.EECycleRate;
+	const u32 cyclepercent = EmuConfig.Speedhacks.EECyclePercent;
 	u32 scale_cycles = 0;
 
-	if (cyclerate == 0 || lowcycles || cyclerate < -99 || cyclerate > 3)
+	// Percentage underclock: each instruction costs 100/percent times as many EE cycles.
+	if (cyclepercent < 100 && cyclerate == 0 && !lowcycles)
+		scale_cycles = (cpuBlockCycles * 400 / cyclepercent) >> 5;
+
+	else if (cyclerate == 0 || lowcycles || cyclerate < -99 || cyclerate > 3)
 		scale_cycles = cpuBlockCycles >> 3;
 
 	else if (cyclerate > 1)
@@ -554,6 +560,7 @@ static void intReset()
 {
 	cpuRegs.branch = 0;
 	branch2 = 0;
+	R5900FastInterp::Reset();
 }
 
 void intEventTest()
@@ -654,8 +661,12 @@ static void intExecute()
 		}
 		else
 		{
+			// The fast path returns whenever it meets code it cannot cache; step that instruction here.
 			while (true)
+			{
+				R5900FastInterp::Run();
 				execI();
+			}
 		}
 	}
 }
@@ -670,6 +681,7 @@ static void intClear(u32 Addr, u32 Size)
 }
 
 static void intShutdown() {
+	R5900FastInterp::Shutdown();
 }
 
 R5900cpu intCpu =

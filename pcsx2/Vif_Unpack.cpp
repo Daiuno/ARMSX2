@@ -254,6 +254,10 @@ template void vifUnpackSetup<1>(const u32 *data);
 
 alignas(16) nVifStruct nVif[2];
 
+#ifdef PCSX2_IOS
+bool newVifDynaRec = false;
+#endif
+
 // Interpreter-style SSE unpacks.  Array layout matches the interpreter C unpacks.
 //  ([USN][Masking][Unpack Type]) [curCycle]
 alignas(16) nVifCall nVifUpk[(2 * 2 * 16) * 4];
@@ -495,7 +499,9 @@ __ri void _nVifUnpackLoop(const u8* data)
 	{
 		u8* dest = getVUptr(idx, vif.tag.addr);
 
-		if (doMode)
+		// Without the dynarec the generated nVifUpk helpers do not exist either; the C table
+		// handles masking itself, so setMasks() above is harmless but unused.
+		if (doMode || !newVifDynaRec)
 		{
 			//if (1) {
 			ft(dest, data);

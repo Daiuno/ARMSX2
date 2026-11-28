@@ -5,7 +5,9 @@
 #include "IconsFontAwesome.h"
 #include "IconsPromptFont.h"
 #include "USB/qemu-usb/USBinternal.h"
+#ifndef PCSX2_IOS
 #include "USB/usb-pad/usb-pad-sdl-ff.h"
+#endif
 #include "USB/USB.h"
 #include "Host.h"
 #include "StateWrapper.h"
@@ -606,7 +608,9 @@ namespace usb_pad
 			return;
 
 		mFFdev.reset();
+#ifndef PCSX2_IOS
 		mFFdev = SDLFFDevice::Create(mFFdevName);
+#endif
 	}
 
 	static void pad_handle_data(USBDevice* dev, USBPacket* p)

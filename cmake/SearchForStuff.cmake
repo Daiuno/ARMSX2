@@ -11,18 +11,30 @@ find_package(Threads REQUIRED)
 # Avoid it by telling cmake to avoid finding frameworks while we search for libpng.
 set(FIND_FRAMEWORK_BACKUP ${CMAKE_FIND_FRAMEWORK})
 set(CMAKE_FIND_FRAMEWORK NEVER)
+if(IOS)
+	# Static deps come from pcsx2-ios/build-dependencies-ios.sh; never pick host (Homebrew) copies.
+	list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
+	set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+	set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+	set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+	list(APPEND CMAKE_IGNORE_PREFIX_PATH /opt/homebrew /usr/local)
+endif()
 find_package(PNG 1.6.40 REQUIRED)
 find_package(JPEG REQUIRED) # No version because flatpak uses libjpeg-turbo.
 find_package(ZLIB REQUIRED) # v1.3, but Mac uses the SDK version.
 find_package(Zstd 1.5.5 REQUIRED)
 find_package(LZ4 REQUIRED)
 find_package(WebP REQUIRED) # v1.3.2, spews an error on Linux because no pkg-config.
-find_package(SDL3 3.2.6 REQUIRED)
+if(NOT IOS)
+	find_package(SDL3 3.2.6 REQUIRED)
+endif()
 find_package(Freetype 2.10 REQUIRED) # 2.10 is the first with COLRv0 support, which we need for rendering emoji
 find_package(plutovg 1.1.0 REQUIRED)
 find_package(plutosvg 0.0.7 REQUIRED)
 find_package(ryml REQUIRED)
-find_package(FFMPEG 7.1 COMPONENTS avcodec avformat avutil swresample swscale REQUIRED)
+if(NOT IOS)
+	find_package(FFMPEG 7.1 COMPONENTS avcodec avformat avutil swresample swscale REQUIRED)
+endif()
 if (WIN32)
 	find_package(DirectX-Headers 1.620.1 REQUIRED)
 endif()
@@ -31,8 +43,16 @@ if(USE_VULKAN)
 	find_package(Shaderc REQUIRED)
 endif()
 
+if(IOS)
+	# Static libwebp pulls in sharpyuv, which FindWebP does not know about.
+	find_library(WEBP_SHARPYUV_LIBRARY NAMES sharpyuv libsharpyuv REQUIRED)
+	set_property(TARGET WebP::libwebp APPEND PROPERTY INTERFACE_LINK_LIBRARIES "${WEBP_SHARPYUV_LIBRARY}")
+endif()
+
 # Platform-specific dependencies.
-if (WIN32)
+if (IOS)
+	# No libcurl or libpcap on iOS; the frontend provides stubs for both.
+elseif (WIN32)
 	add_subdirectory(3rdparty/D3D12MemAlloc EXCLUDE_FROM_ALL)
 	add_subdirectory(3rdparty/winpixeventruntime EXCLUDE_FROM_ALL)
 	add_subdirectory(3rdparty/winwil EXCLUDE_FROM_ALL)

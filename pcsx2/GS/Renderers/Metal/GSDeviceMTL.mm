@@ -31,6 +31,17 @@ GSDevice* MakeGSDeviceMTL()
 std::vector<GSAdapterInfo> GetMetalAdapterList()
 { @autoreleasepool {
 	std::vector<GSAdapterInfo> list;
+#if TARGET_OS_IPHONE
+	// iOS exposes a single GPU and has no MTLCopyAllDevices.
+	if (auto dev = MRCTransfer(MTLCreateSystemDefaultDevice()))
+	{
+		GSAdapterInfo ai;
+		ai.name = [[dev name] UTF8String];
+		ai.max_texture_size = GSMTLDevice::GetMaxTextureSize(dev);
+		ai.max_upscale_multiplier = GSGetMaxUpscaleMultiplier(ai.max_texture_size);
+		list.push_back(std::move(ai));
+	}
+#else
 	auto devs = MRCTransfer(MTLCopyAllDevices());
 	for (id<MTLDevice> dev in devs.Get())
 	{
@@ -40,6 +51,7 @@ std::vector<GSAdapterInfo> GetMetalAdapterList()
 		ai.max_upscale_multiplier = GSGetMaxUpscaleMultiplier(ai.max_texture_size);
 		list.push_back(std::move(ai));
 	}
+#endif
 	return list;
 }}
 
@@ -855,19 +867,31 @@ bool GSDeviceMTL::HasSurface()  const { return static_cast<bool>(m_layer);}
 void GSDeviceMTL::AttachSurfaceOnMainThread()
 {
 	pxAssert([NSThread isMainThread]);
+#if TARGET_OS_IPHONE
+	// UIViews cannot swap layers, so the host view must already be CAMetalLayer-backed (+layerClass).
+	m_view = MRCRetain((__bridge UIView*)m_window_info.window_handle);
+	CAMetalLayer* layer = static_cast<CAMetalLayer*>([m_view layer]);
+	pxAssertRel([layer isKindOfClass:[CAMetalLayer class]], "Host view is not backed by a CAMetalLayer");
+	m_layer = MRCRetain(layer);
+	[m_layer setDevice:m_dev.dev];
+	[m_layer setDrawableSize:CGSizeMake(m_window_info.surface_width, m_window_info.surface_height)];
+#else
 	m_layer = MRCRetain([CAMetalLayer layer]);
 	[m_layer setDrawableSize:CGSizeMake(m_window_info.surface_width, m_window_info.surface_height)];
 	[m_layer setDevice:m_dev.dev];
 	m_view = MRCRetain((__bridge NSView*)m_window_info.window_handle);
 	[m_view setWantsLayer:YES];
 	[m_view setLayer:m_layer];
+#endif
 }
 
 void GSDeviceMTL::DetachSurfaceOnMainThread()
 {
 	pxAssert([NSThread isMainThread]);
+#if !TARGET_OS_IPHONE
 	[m_view setLayer:nullptr];
 	[m_view setWantsLayer:NO];
+#endif
 	m_view = nullptr;
 	m_layer = nullptr;
 }
@@ -977,6 +1001,7 @@ bool GSDeviceMTL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 	if (!GSDevice::Create(vsync_mode, allow_present_throttle))
 		return false;
 
+#if !TARGET_OS_IPHONE
 	NSString* ns_adapter_name = [NSString stringWithUTF8String:GSConfig.Adapter.c_str()];
 	auto devs = MRCTransfer(MTLCopyAllDevices());
 	for (id<MTLDevice> dev in devs.Get())
@@ -984,6 +1009,7 @@ bool GSDeviceMTL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 		if ([[dev name] isEqualToString:ns_adapter_name])
 			m_dev = GSMTLDevice(MRCRetain(dev));
 	}
+#endif
 	if (!m_dev.dev)
 	{
 		if (GSConfig.Adapter == GetDefaultAdapter())
@@ -1037,7 +1063,9 @@ bool GSDeviceMTL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 
 		// Metal does not support mailbox.
 		m_vsync_mode = (m_vsync_mode == GSVSyncMode::Mailbox) ? GSVSyncMode::FIFO : m_vsync_mode;
+#if !TARGET_OS_IPHONE
 		[m_layer setDisplaySyncEnabled:m_vsync_mode == GSVSyncMode::FIFO];
+#endif
 	}
 	else
 	{
@@ -1049,14 +1077,28 @@ bool GSDeviceMTL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 	m_features.broken_point_sampler = false;
 	m_features.vs_expand = !GSConfig.DisableVertexShaderExpand;
 	m_features.primitive_id = m_dev.features.primid;
+#if TARGET_OS_IPHONE
+	// iOS has no render-target barrier scope; Apple GPUs read the framebuffer via fetch instead.
+	m_features.texture_barrier = false;
+#else
 	m_features.texture_barrier = true;
+#endif
 	m_features.multidraw_fb_copy = false;
 	m_features.provoking_vertex_last = false;
 	m_features.point_expand = true;
 	m_features.line_expand = false;
 	m_features.prefer_new_textures = true;
+#if TARGET_OS_IPHONE
+	// BC formats only exist on M-series iPads; texture replacement packs fall back to RGBA elsewhere.
+	bool bc_textures = false;
+	if (@available(iOS 16.4, *))
+		bc_textures = [m_dev.dev supportsBCTextureCompression];
+	m_features.dxt_textures = bc_textures;
+	m_features.bptc_textures = bc_textures;
+#else
 	m_features.dxt_textures = true;
 	m_features.bptc_textures = true;
+#endif
 	m_features.framebuffer_fetch = m_dev.features.framebuffer_fetch && !GSConfig.DisableFramebufferFetch;
 	m_features.stencil_buffer = true;
 	m_features.cas_sharpening = true;
@@ -1354,8 +1396,15 @@ void GSDeviceMTL::DestroySurface()
 {
 	if (!m_layer)
 		return;
+#if TARGET_OS_IPHONE
+	// The host owns the view, so dropping our references is thread-safe. Hopping to the main thread
+	// here would deadlock a host that blocks the main thread while the VM shuts down.
+	m_view = nullptr;
+	m_layer = nullptr;
+#else
 	OnMainThread([this]{ DetachSurfaceOnMainThread(); });
 	m_layer = nullptr;
+#endif
 }
 
 bool GSDeviceMTL::UpdateWindow()
@@ -1502,8 +1551,10 @@ void GSDeviceMTL::EndPresent()
 				{
 					[[MTLCaptureManager sharedCaptureManager] stopCapture];
 					Console.WriteLn("Metal Trace Capture to /tmp/PCSX2MTLCapture.gputrace finished");
+#if !TARGET_OS_IPHONE
 					[[NSWorkspace sharedWorkspace] selectFile:path
 					                 inFileViewerRootedAtPath:@"/tmp/"];
+#endif
 				}
 			}
 			else if (s_capture_next)
@@ -1547,7 +1598,9 @@ void GSDeviceMTL::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 		return;
 
 	m_vsync_mode = (mode == GSVSyncMode::Mailbox) ? GSVSyncMode::FIFO : mode;
+#if !TARGET_OS_IPHONE
 	[m_layer setDisplaySyncEnabled:m_vsync_mode == GSVSyncMode::FIFO];
+#endif
 }
 
 bool GSDeviceMTL::SetGPUTimingEnabled(bool enabled)
@@ -2139,9 +2192,16 @@ void GSDeviceMTL::MRESetSampler(SamplerSelector sel)
 
 static void textureBarrier(id<MTLRenderCommandEncoder> enc)
 {
+#if TARGET_OS_IPHONE
+	if (@available(iOS 16.0, *))
+		[enc memoryBarrierWithScope:MTLBarrierScopeTextures
+		                afterStages:MTLRenderStageFragment
+		               beforeStages:MTLRenderStageFragment];
+#else
 	[enc memoryBarrierWithScope:MTLBarrierScopeRenderTargets
 	                afterStages:MTLRenderStageFragment
 	               beforeStages:MTLRenderStageFragment];
+#endif
 }
 
 void GSDeviceMTL::MRESetTexture(GSTexture* tex, int pos)

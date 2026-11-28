@@ -30,6 +30,10 @@
 #include "PerformanceMetrics.h"
 #include "R3000A.h"
 #include "R5900.h"
+#include "VUmicro.h"
+
+#include <algorithm>
+#include <chrono>
 #include "Recording/InputRecording.h"
 #include "Recording/InputRecordingControls.h"
 #include "SIO/Memcard/MemoryCardFile.h"
@@ -2719,7 +2723,13 @@ void VMManager::InitializeCPUProviders()
 	vu1Thread.Open();
 #endif
 
+#ifdef PCSX2_IOS
+	newVifDynaRec = HostSys::IsJITAvailable();
+	if (newVifDynaRec)
+		VifUnpackSSE_Init();
+#else
 	VifUnpackSSE_Init();
+#endif
 }
 
 void VMManager::ShutdownCPUProviders()
@@ -2784,7 +2794,7 @@ void VMManager::Internal::ClearCPUExecutionCaches()
 	CpuVU0->Reset();
 	CpuVU1->Reset();
 
-	if constexpr (newVifDynaRec)
+	if (newVifDynaRec)
 	{
 		dVifReset(0);
 		dVifReset(1);

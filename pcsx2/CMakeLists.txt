@@ -110,6 +110,7 @@ set(pcsx2Sources
 	R3000AInterpreter.cpp
 	R3000AOpcodeTables.cpp
 	R5900.cpp
+	R5900FastInterp.cpp
 	R5900OpcodeImpl.cpp
 	R5900OpcodeTables.cpp
 	SaveState.cpp
@@ -143,6 +144,7 @@ set(pcsx2Sources
 	VU0microInterp.cpp
 	VU1micro.cpp
 	VU1microInterp.cpp
+	VUThreaded.cpp
 	VUflags.cpp
 	VUmicroMem.cpp
 	VUops.cpp
@@ -188,6 +190,7 @@ set(pcsx2Headers
 	PrecompiledHeader.h
 	R3000A.h
 	R5900.h
+	R5900FastInterp.h
 	R5900OpcodeTables.h
 	SaveState.h
 	ShaderCacheVersion.h
@@ -211,7 +214,9 @@ set(pcsx2Headers
 	vtlb.h
 	VUflags.h
 	VUmicro.h
-	VUops.h)
+	VUops.h
+	VUThreaded.h
+	VUThreadedOps.inl)
 
 # CDVD sources
 set(pcsx2CDVDSources
@@ -723,7 +728,7 @@ elseif(LINUX)
 	list(APPEND pcsx2USBHeaders
 		USB/usb-eyetoy/cam-linux.h
 	)
-elseif(APPLE)
+elseif(APPLE AND NOT IOS)
 	list(APPEND pcsx2USBSources
 		USB/usb-eyetoy/cam-macos.mm
 	)
@@ -1061,6 +1066,25 @@ set(pcsx2arm64Headers
 	arm64/AsmHelpers.h
 )
 
+# iOS: no SDL, cubeb, libpcap, FFmpeg or IOKit. pcsx2-ios supplies the audio
+# backend, CDVD/HTTP/PCAP stubs and a no-op video capture in their place.
+if(IOS)
+	list(REMOVE_ITEM pcsx2Sources GS/GSCapture.cpp)
+	list(REMOVE_ITEM pcsx2GSSources GS/GSCapture.cpp)
+	list(REMOVE_ITEM pcsx2DEV9Sources DEV9/pcap_io.cpp)
+	list(REMOVE_ITEM pcsx2USBSources
+		USB/usb-mic/audiodev-cubeb.cpp
+		USB/usb-pad/usb-pad-sdl-ff.cpp)
+	list(REMOVE_ITEM pcsx2USBHeaders
+		USB/usb-mic/audiodev-cubeb.h
+		USB/usb-pad/usb-pad-sdl-ff.h)
+	list(REMOVE_ITEM pcsx2HostSources
+		Host/CubebAudioStream.cpp
+		Host/SDLAudioStream.cpp)
+	list(REMOVE_ITEM pcsx2InputSources Input/SDLInputSource.cpp)
+	list(REMOVE_ITEM pcsx2InputHeaders Input/SDLInputSource.h)
+endif()
+
 # These ones benefit a lot from LTO
 set(pcsx2LTOSources
 	${pcsx2Sources}
@@ -1135,7 +1159,7 @@ endif()
 
 target_sources(PCSX2 PRIVATE ${pcsx2USBSources} ${pcsx2USBHeaders})
 
-if(APPLE OR BSD)
+if((APPLE AND NOT IOS) OR BSD)
 	if(APPLE)
 		target_sources(PCSX2 PRIVATE
 			${pcsx2OSXSources})
@@ -1154,13 +1178,11 @@ target_link_libraries(PCSX2_FLAGS INTERFACE
 	libchdr
 	libzip::zip
 	cpuinfo
-	cubeb
 	rcheevos
 	discord-rpc
 	simpleini
 	freesurround
 	Freetype::Freetype
-	SDL3::SDL3
 	ZLIB::ZLIB
 	LZ4::LZ4
 	SoundTouch::SoundTouch
@@ -1173,6 +1195,13 @@ target_link_libraries(PCSX2_FLAGS INTERFACE
 	plutosvg::plutosvg
 	${LIBC_LIBRARIES}
 )
+
+if(NOT IOS)
+	target_link_libraries(PCSX2_FLAGS INTERFACE
+		cubeb
+		SDL3::SDL3
+	)
+endif()
 
 if(WIN32)
 	target_link_libraries(PCSX2_FLAGS INTERFACE
@@ -1199,7 +1228,7 @@ if(WIN32)
 		dwmapi.lib
 		OneCore.lib
 	)
-else()
+elseif(NOT IOS)
 	target_link_libraries(PCSX2_FLAGS INTERFACE
 		PCAP::PCAP
 	)
@@ -1222,6 +1251,9 @@ if(COMMAND target_precompile_headers)
 	message("Using precompiled headers.")
 	target_precompile_headers(PCSX2_FLAGS INTERFACE PrecompiledHeader.h)
 endif()
+
+# VU float results must match SSE bit-for-bit, so no fused multiply-add (the PCH is built with fp-contract=fast).
+set_source_files_properties(VUThreaded.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-ffp-contract=off")
 
 # Copy resource files if needed
 function(pcsx2_resource target path basedir)
@@ -1250,7 +1282,15 @@ fixup_file_properties(PCSX2)
 # To ensure the dependency build script's headers are preferred, push any directories that look like */local/include to the end.
 force_include_last(PCSX2_FLAGS "/(usr|local)/include/?$")
 
-if (APPLE)
+if (IOS)
+	target_link_libraries(PCSX2_FLAGS INTERFACE
+		"-framework UIKit"
+		"-framework Metal"
+		"-framework QuartzCore"
+		"-framework AudioToolbox"
+		"-framework AVFoundation"
+	)
+elseif (APPLE)
 	find_library(APPKIT_LIBRARY AppKit)
 	find_library(IOKIT_LIBRARY IOKit)
 	find_library(METAL_LIBRARY Metal)

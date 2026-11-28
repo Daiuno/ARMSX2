@@ -9,6 +9,10 @@
 
 #include <thread>
 
+#ifdef PCSX2_IOS
+#include <pthread/qos.h>
+#endif
+
 VU_Thread vu1Thread;
 
 #define MTVU_ALWAYS_KICK 0
@@ -128,6 +132,10 @@ void VU_Thread::Reset()
 void VU_Thread::ExecuteRingBuffer()
 {
 	Threading::SetNameOfCurrentThread("MTVU");
+#ifdef PCSX2_IOS
+	// VU1 is on the EE's critical path; keep it eligible for the performance cores.
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
 	for (;;)
 	{

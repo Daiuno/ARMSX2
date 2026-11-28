@@ -18,6 +18,10 @@
 #include <mutex>
 #include <thread>
 
+#ifdef PCSX2_IOS
+#include <pthread/qos.h>
+#endif
+
 // Uncomment this to enable profiling of the GS RingBufferCopy function.
 //#define PCSX2_GSRING_SAMPLING_STATS
 
@@ -143,6 +147,10 @@ void MTGS::ShutdownThread()
 
 void MTGS::ThreadEntryPoint()
 {
+#ifdef PCSX2_IOS
+	// The EE thread stays at USER_INTERACTIVE. GS is not the frame-time limit.
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
 	Threading::SetNameOfCurrentThread("GS");
 
 	// GS can hit SMC write traps when executing InitAndReadFIFO

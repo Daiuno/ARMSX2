@@ -960,8 +960,9 @@ void Host::SetMouseLock(bool state)
 
 std::optional<WindowInfo> Host::AcquireRenderWindow(bool recreate_window)
 {
-	// Called on the GS thread when the device opens; keep it on the performance cores.
-	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	// Called on the GS thread when the device opens. Stay below the EE thread so the
+	// saturated interpreter keeps a performance core.
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 
 	std::lock_guard lock(s_window_mutex);
 	if (!s_window_info.window_handle)

@@ -14,6 +14,26 @@ using namespace vtlb_private;
 // Shared with the plain interpreter so both paths settle cycles through intUpdateCPUCycles().
 extern u32 cpuBlockCycles;
 
+// Physical 4 KB pages in the low 512 MB. A store bumps only its page, so a hot
+// code page is not recompared just because the stack was written.
+static u32 s_page_epoch[1 << 17];
+static u32 s_bulk_epoch;
+
+// Host pointer for one direct-mapped 4 KB page. Consecutive loads in a loop stay on it.
+static u32 s_fast_page = ~0u;
+static uptr s_fast_base = 0;
+
+static void NoteStore(u32 addr, u32 size)
+{
+	if (size == 0)
+		return;
+	const u32 first = (addr & 0x1fffffffu) >> 12;
+	const u32 last = ((addr + size - 1) & 0x1fffffffu) >> 12;
+	s_page_epoch[first]++;
+	if (last != first && last < std::size(s_page_epoch))
+		s_page_epoch[last]++;
+}
+
 namespace
 {
 	enum class Kind : u8
@@ -146,6 +166,8 @@ namespace
 		bool valid;
 		bool idle; // Recompiler-style wait loop: the loop body cannot change state between iterations.
 		bool fallback; // First instruction must be stepped by execI().
+		u32 page_epoch;
+		u32 bulk_epoch;
 		Block* link[2]; // Last successor seen for the taken and fall-through exits.
 
 		Op* ops() { return reinterpret_cast<Op*>(this + 1); }
@@ -155,7 +177,9 @@ namespace
 	};
 	static_assert(sizeof(Block) % alignof(Op) == 0);
 
-	constexpr u32 MAX_BLOCK_INSNS = 64;
+	// Straight-line code used to split every 64 instructions and pay for a lookup
+	// and a memory compare on each piece. The arena is already 16 MB.
+	constexpr u32 MAX_BLOCK_INSNS = 256;
 	constexpr u32 MAX_BLOCK_OPS = MAX_BLOCK_INSNS + 3;
 	constexpr size_t MAX_BLOCK_BYTES = sizeof(Block) + MAX_BLOCK_OPS * sizeof(Op) + (MAX_BLOCK_INSNS + 2) * sizeof(u32) + 16;
 	constexpr size_t ARENA_SIZE = 16 * 1024 * 1024;
@@ -638,6 +662,8 @@ namespace
 		b->valid = true;
 		b->idle = idle;
 		b->fallback = fallback;
+		b->page_epoch = s_page_epoch[(start & 0x1fffffffu) >> 12];
+		b->bulk_epoch = s_bulk_epoch;
 		b->link[0] = nullptr;
 		b->link[1] = nullptr;
 		std::memcpy(b->ops(), s_scratch_ops, nops * sizeof(Op));
@@ -645,22 +671,37 @@ namespace
 		return b;
 	}
 
+	__fi bool PrepareFastPage(u32 addr, u32 size)
+	{
+		const u32 off = addr & (VTLB_PAGE_SIZE - 1);
+		if (off + size > VTLB_PAGE_SIZE)
+			return false;
+		const u32 page = addr >> VTLB_PAGE_BITS;
+		if (page == s_fast_page) [[likely]]
+			return true;
+		const auto vmv = vtlbdata.vmap[page];
+		if (vmv.isHandler(addr))
+			return false;
+		s_fast_page = page;
+		s_fast_base = vmv.assumePtr(addr & ~static_cast<u32>(VTLB_PAGE_MASK));
+		return true;
+	}
+
 	template <typename T>
 	__fi T ReadMem(u32 addr)
 	{
-		const auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
-		if (!vmv.isHandler(addr)) [[likely]]
-			return *reinterpret_cast<const T*>(vmv.assumePtr(addr));
+		if (PrepareFastPage(addr, sizeof(T))) [[likely]]
+			return *reinterpret_cast<const T*>(s_fast_base + (addr & (VTLB_PAGE_SIZE - 1)));
 		return vtlb_memRead<T>(addr);
 	}
 
 	template <typename T>
 	__fi void WriteMem(u32 addr, T data)
 	{
-		const auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
-		if (!vmv.isHandler(addr)) [[likely]]
+		if (PrepareFastPage(addr, sizeof(T))) [[likely]]
 		{
-			*reinterpret_cast<T*>(vmv.assumePtr(addr)) = data;
+			*reinterpret_cast<T*>(s_fast_base + (addr & (VTLB_PAGE_SIZE - 1))) = data;
+			NoteStore(addr, sizeof(T));
 			return;
 		}
 		vtlb_memWrite<T>(addr, data);
@@ -668,18 +709,17 @@ namespace
 
 	__fi r128 ReadMem128(u32 addr)
 	{
-		const auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
-		if (!vmv.isHandler(addr)) [[likely]]
-			return r128_load(reinterpret_cast<const void*>(vmv.assumePtr(addr)));
+		if (PrepareFastPage(addr, 16)) [[likely]]
+			return r128_load(reinterpret_cast<const void*>(s_fast_base + (addr & (VTLB_PAGE_SIZE - 1))));
 		return vtlb_memRead128(addr);
 	}
 
 	__fi void WriteMem128(u32 addr, const GPR_reg& value)
 	{
-		const auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
-		if (!vmv.isHandler(addr)) [[likely]]
+		if (PrepareFastPage(addr, 16)) [[likely]]
 		{
-			std::memcpy(reinterpret_cast<void*>(vmv.assumePtr(addr)), &value, sizeof(value));
+			std::memcpy(reinterpret_cast<void*>(s_fast_base + (addr & (VTLB_PAGE_SIZE - 1))), &value, sizeof(value));
+			NoteStore(addr, sizeof(value));
 			return;
 		}
 		vtlb_memWrite128(addr, r128_load(&value));
@@ -700,9 +740,23 @@ namespace
 		return (addr & 0xFFFFE000) == 0x10000000;
 	}
 
+	// The default speedhack (rate 0, percent 100) is one shift. The full function
+	// is an out-of-line call on every block exit.
+	__fi void CommitBlockCycles()
+	{
+		if (EmuConfig.Speedhacks.EECycleRate == 0 && EmuConfig.Speedhacks.EECyclePercent >= 100) [[likely]]
+		{
+			const u32 scale = cpuBlockCycles >> 3;
+			cpuRegs.cycle += scale < 1 ? 1u : scale;
+			cpuBlockCycles &= 7u;
+			return;
+		}
+		intUpdateCPUCycles();
+	}
+
 	__fi bool CounterSync(const Op* op)
 	{
-		intUpdateCPUCycles();
+		CommitBlockCycles();
 		intEventTest();
 		return cpuRegs.pc == op->pc + 4;
 	}
@@ -1049,7 +1103,7 @@ namespace
 #undef INTERP_OR_EXIT
 #undef FLUSH_CYCLES
 
-		intUpdateCPUCycles();
+		CommitBlockCycles();
 
 		if (exit_kind == EXIT_TAKEN && b->idle && target == b->start && EmuConfig.Speedhacks.WaitLoop)
 		{
@@ -1070,10 +1124,7 @@ namespace
 void R5900FastInterp::Run()
 {
 	if (!IsUsable() || !AllocateCache())
-	{
-		s_probe.fallbacks++;
 		return;
-	}
 
 	Block* prev = nullptr;
 	u32 prev_epoch = 0;
@@ -1086,25 +1137,16 @@ void R5900FastInterp::Run()
 			s_reset_pending = false;
 			ClearCache();
 			if (!IsUsable())
-			{
-				s_probe.fallbacks++;
 				return;
-			}
 		}
 
 		const u32 pc = cpuRegs.pc;
 		if (pc & 3)
-		{
-			s_probe.fallbacks++;
 			return;
-		}
 
 		const auto vmv = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
 		if (vmv.isHandler(pc))
-		{
-			s_probe.fallbacks++;
 			return;
-		}
 		const u32* src = reinterpret_cast<const u32*>(vmv.assumePtr(pc));
 
 		const bool prev_live = prev && prev_epoch == s_epoch && prev_exit != EXIT_OTHER;
@@ -1113,10 +1155,7 @@ void R5900FastInterp::Run()
 		{
 			Block* linked = prev->link[prev_exit];
 			if (linked && linked->start == pc && linked->valid)
-			{
 				b = linked;
-				s_probe.linked++;
-			}
 		}
 
 		if (!b)
@@ -1127,32 +1166,30 @@ void R5900FastInterp::Run()
 			{
 				b = BuildBlock(pc, src);
 				s_table[slot] = b;
-				s_probe.builds++;
-			}
-			else
-			{
-				s_probe.hits++;
 			}
 			if (prev_live && prev_epoch == s_epoch)
 				prev->link[prev_exit] = b;
 		}
 
-		if (!BlockMatches(b, src)) [[unlikely]]
+		const u32 page = (b->start & 0x1fffffffu) >> 12;
+		if (s_page_epoch[page] != b->page_epoch || s_bulk_epoch != b->bulk_epoch)
 		{
-			// Self-modifying code: drop the stale block and decode again from memory.
-			b->valid = false;
-			b = BuildBlock(pc, src);
-			s_table[HashPC(pc)] = b;
-			s_probe.smc++;
-			s_probe.builds++;
+			if (!BlockMatches(b, src)) [[unlikely]]
+			{
+				// Self-modifying code: drop the stale block and decode again from memory.
+				b->valid = false;
+				b = BuildBlock(pc, src);
+				s_table[HashPC(pc)] = b;
+			}
+			else
+			{
+				b->page_epoch = s_page_epoch[page];
+				b->bulk_epoch = s_bulk_epoch;
+			}
 		}
 
 		if (b->fallback)
-		{
-			s_probe.fallbacks++;
 			return;
-		}
-		s_probe.blocks++;
 
 		prev = b;
 		prev_epoch = s_epoch;
@@ -1170,6 +1207,21 @@ R5900FastInterp::Stats R5900FastInterp::ConsumeStats()
 void R5900FastInterp::Reset()
 {
 	s_reset_pending = true;
+}
+
+void R5900FastInterp::NotifyGuestStore(u32 addr, u32 size)
+{
+	NoteStore(addr, size);
+}
+
+void R5900FastInterp::NotifyGuestBulk()
+{
+	s_bulk_epoch++;
+}
+
+void R5900FastInterp::DropFastPage()
+{
+	s_fast_page = ~0u;
 }
 
 void R5900FastInterp::Shutdown()

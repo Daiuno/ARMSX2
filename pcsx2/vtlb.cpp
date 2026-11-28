@@ -17,6 +17,7 @@
 */
 
 #include "Common.h"
+#include "R5900FastInterp.h"
 #include "vtlb.h"
 #include "COP0.h"
 #include "Cache.h"
@@ -246,6 +247,7 @@ RETURNS_R128 vtlb_memRead128(u32 mem)
 template <typename DataType>
 void vtlb_memWrite(u32 addr, DataType data)
 {
+	R5900FastInterp::NotifyGuestStore(addr, sizeof(DataType));
 	static const uint DataSize = sizeof(DataType) * 8;
 
 	auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
@@ -287,6 +289,7 @@ void vtlb_memWrite(u32 addr, DataType data)
 
 void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
 {
+	R5900FastInterp::NotifyGuestStore(mem, 16);
 	auto vmv = vtlbdata.vmap[mem >> VTLB_PAGE_BITS];
 
 	if (!vmv.isHandler(mem))
@@ -1187,6 +1190,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 		paddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
+	R5900FastInterp::DropFastPage();
 }
 
 void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
@@ -1218,6 +1222,7 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
 		bu8 += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
+	R5900FastInterp::DropFastPage();
 }
 
 void vtlb_VMapUnmap(u32 vaddr, u32 size)
@@ -1233,6 +1238,7 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
 		vaddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
+	R5900FastInterp::DropFastPage();
 }
 
 // vtlb_Init -- Clears vtlb handlers and memory mappings.

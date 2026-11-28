@@ -20,6 +20,15 @@ namespace R5900FastInterp
 	/// Releases the block cache memory.
 	void Shutdown();
 
+	/// A store landed in guest memory. Blocks on that page are checked on their next entry.
+	void NotifyGuestStore(u32 addr, u32 size);
+
+	/// A DMA or other bulk writer changed guest RAM. Every block is checked once.
+	void NotifyGuestBulk();
+
+	/// A virtual page was remapped. The direct-page pointer cache must not keep it.
+	void DropFastPage();
+
 	/// Block-cache counters since the previous call. Sampled once a second from the CPU thread.
 	struct Stats
 	{

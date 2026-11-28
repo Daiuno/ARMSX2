@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "Hardware.h"
 #include "MTVU.h"
+#include "R5900FastInterp.h"
 
 #include "IPU/IPUdma.h"
 #include "ps2/HwInternal.h"
@@ -80,6 +81,8 @@ __fi void setDmacStat(u32 num)
 // Note: Dma addresses are guaranteed to be aligned to 16 bytes (128 bits)
 __fi tDMA_TAG* SPRdmaGetAddr(u32 addr, bool write)
 {
+	if (write)
+		R5900FastInterp::NotifyGuestBulk();
 	// if (addr & 0xf) { DMA_LOG("*PCSX2*: DMA address not 128bit aligned: %8.8x", addr); }
 
 	//For some reason Getaway references SPR Memory from itself using SPR0, oh well, let it i guess...
@@ -148,6 +151,8 @@ __fi tDMA_TAG* SPRdmaGetAddr(u32 addr, bool write)
 // Note: Dma addresses are guaranteed to be aligned to 16 bytes (128 bits)
 __ri tDMA_TAG *dmaGetAddr(u32 addr, bool write)
 {
+	if (write)
+		R5900FastInterp::NotifyGuestBulk();
 	// if (addr & 0xf) { DMA_LOG("*PCSX2*: DMA address not 128bit aligned: %8.8x", addr); }
 	if (DMA_TAG(addr).SPR) return (tDMA_TAG*)&eeMem->Scratch[addr & 0x3ff0];
 

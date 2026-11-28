@@ -133,8 +133,9 @@ void VU_Thread::ExecuteRingBuffer()
 {
 	Threading::SetNameOfCurrentThread("MTVU");
 #ifdef PCSX2_IOS
-	// VU1 is on the EE's critical path; keep it eligible for the performance cores.
-	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	// Below the EE thread. Both at USER_INTERACTIVE made the scheduler share the two
+	// performance cores; the EE is the saturated one and keeps the higher class.
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
 
 	for (;;)

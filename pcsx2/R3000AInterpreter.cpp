@@ -10,6 +10,7 @@
 #include "DebugTools/Breakpoints.h"
 #include "IopBios.h"
 #include "IopHw.h"
+#include "IopMem.h"
 
 using namespace R3000A;
 
@@ -204,6 +205,18 @@ void psxCheckMemcheck()
 ///////////////////////////////////////////
 // These macros are used to assemble the repassembler functions
 
+static __fi u32 iopFetchInsn(u32 pc)
+{
+	// Instruction fetch almost always hits a mapped RAM or BIOS page. iopMemRead32
+	// still handles the SIF page and unmapped addresses.
+	const u32 phys = pc & 0x1fffffffu;
+	const u32 page = phys >> 16;
+	const uptr base = psxMemRLUT[page];
+	if (base != 0 && page != 0x1d00) [[likely]]
+		return *reinterpret_cast<const u32*>(base + (phys & 0xffff));
+	return iopMemRead32(pc);
+}
+
 static __fi void execI()
 {
 	// This function is called for every instruction.
@@ -219,19 +232,93 @@ static __fi void execI()
 #endif
 
 	// Inject IRX hack
-	if (psxRegs.pc == 0x1630 && EmuConfig.CurrentIRX.length() > 3) {
+	if (psxRegs.pc == 0x1630 && EmuConfig.CurrentIRX.length() > 3) [[unlikely]] {
 		if (iopMemRead32(0x20018) == 0x1F) {
 			// FIXME do I need to increase the module count (0x1F -> 0x20)
 			iopMemWrite32(0x20094, 0xbffc0000);
 		}
 	}
 
-	psxRegs.code = iopMemRead32(psxRegs.pc);
+	psxRegs.code = iopFetchInsn(psxRegs.pc);
 
 		PSXCPU_LOG("%s", disR3000AF(psxRegs.code, psxRegs.pc));
 
 	psxRegs.pc+= 4;
 	psxRegs.cycle++;
+
+	// Common ALU and aligned RAM loads/stores stay in this function. Everything
+	// else, including branches and hardware registers, keeps the indirect handler.
+	switch (psxRegs.code >> 26)
+	{
+		case 0:
+			switch (_Funct_)
+			{
+				case 0: if (_Rd_) _rRd_ = _u32(_rRt_) << _Sa_; return;
+				case 2: if (_Rd_) _rRd_ = _u32(_rRt_) >> _Sa_; return;
+				case 3: if (_Rd_) _rRd_ = static_cast<s32>(_rRt_) >> _Sa_; return;
+				case 33: if (_Rd_) _rRd_ = _u32(_rRs_) + _u32(_rRt_); return;
+				case 35: if (_Rd_) _rRd_ = _u32(_rRs_) - _u32(_rRt_); return;
+				case 36: if (_Rd_) _rRd_ = _u32(_rRs_) & _u32(_rRt_); return;
+				case 37: if (_Rd_) _rRd_ = _u32(_rRs_) | _u32(_rRt_); return;
+				case 38: if (_Rd_) _rRd_ = _u32(_rRs_) ^ _u32(_rRt_); return;
+				case 42: if (_Rd_) _rRd_ = static_cast<s32>(_rRs_) < static_cast<s32>(_rRt_); return;
+				case 43: if (_Rd_) _rRd_ = _u32(_rRs_) < _u32(_rRt_); return;
+				default: break;
+			}
+			break;
+
+		case 8:
+		case 9:
+			if (_Rt_) _rRt_ = _u32(_rRs_) + _Imm_;
+			return;
+		case 12: if (_Rt_) _rRt_ = _u32(_rRs_) & _ImmU_; return;
+		case 13: if (_Rt_) _rRt_ = _u32(_rRs_) | _ImmU_; return;
+		case 14: if (_Rt_) _rRt_ = _u32(_rRs_) ^ _ImmU_; return;
+		case 15: if (_Rt_) _rRt_ = psxRegs.code << 16; return;
+
+		case 35:
+		{
+			const u32 addr = _u32(_rRs_) + _Imm_;
+			u32 value;
+			// Only the 2 MB IOP RAM. 0x1D000000 is SIF and shares a LUT entry, but
+			// reads have to go through iopMemRead32 or the BIOS never sees the EE.
+			if ((addr & 3) == 0)
+			{
+				const u32 phys = addr & 0x1fffffffu;
+				const u32 page = phys >> 16;
+				const uptr base = page < 0x20 ? psxMemRLUT[page] : 0;
+				if (base != 0)
+					value = *reinterpret_cast<const u32*>(base + (phys & 0xffff));
+				else
+					value = iopMemRead32(addr);
+			}
+			else
+				value = iopMemRead32(addr);
+			if (_Rt_)
+				_rRt_ = value;
+			return;
+		}
+		case 43:
+		{
+			const u32 addr = _u32(_rRs_) + _Imm_;
+			const u32 value = _u32(_rRt_);
+			if ((addr & 3) == 0 && (psxRegs.CP0.n.Status & 0x10000) == 0)
+			{
+				const u32 phys = addr & 0x1fffffffu;
+				const u32 page = phys >> 16;
+				const uptr base = page < 0x20 ? psxMemWLUT[page] : 0;
+				if (base != 0)
+				{
+					*reinterpret_cast<u32*>(base + (phys & 0xffff)) = value;
+					return;
+				}
+			}
+			iopMemWrite32(addr, value);
+			return;
+		}
+		default:
+			break;
+	}
 
 	psxBSC[psxRegs.code >> 26]();
 }

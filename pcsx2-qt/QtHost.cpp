@@ -1182,6 +1182,14 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 	emit g_emu_thread->onAchievementsHardcoreModeChanged(enabled);
 }
 
+void Host::OnAchievementsClientEvent(const rc_client_event_t*)
+{
+}
+
+void Host::OnAchievementsGameLoaded(const std::string&, const std::string&, const Achievements::GameSummary&)
+{
+}
+
 bool Host::ShouldPreferHostFileSelector()
 {
 #ifdef __linux__

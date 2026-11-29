@@ -259,6 +259,14 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 {
 }
 
+void Host::OnAchievementsClientEvent(const rc_client_event_t*)
+{
+}
+
+void Host::OnAchievementsGameLoaded(const std::string&, const std::string&, const Achievements::GameSummary&)
+{
+}
+
 bool Host::LocaleCircleConfirm()
 {
 	return false;

@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // No-op implementations for desktop-only subsystems that are excluded from the iOS build
-// (FFmpeg capture, physical disc drives, libcurl, libpcap).
+// (FFmpeg capture, physical disc drives, libpcap). HTTP is HTTPDownloaderNSURL.mm.
 
 #include "common/Error.h"
-#include "common/HTTPDownloader.h"
 #include "common/Threading.h"
 
 #include "CDVD/CDVDdiscReader.h"
@@ -168,13 +167,6 @@ std::vector<std::string> GetOpticalDriveList()
 void GetValidDrive(std::string& drive)
 {
 	drive.clear();
-}
-
-// MARK: - HTTP
-
-std::unique_ptr<HTTPDownloader> HTTPDownloader::Create(std::string user_agent)
-{
-	return {};
 }
 
 // MARK: - PCAP networking

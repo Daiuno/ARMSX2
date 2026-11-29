@@ -27,6 +27,7 @@
 
 #include "Achievements.h"
 #include "Config.h"
+#include "rc_client.h"
 #include "GS.h"
 #include "GS/GS.h"
 #include "CDVD/CDVD.h"
@@ -65,7 +66,11 @@ static constexpr int64_t SAVE_STATE_TIMEOUT_NS = 20 * NSEC_PER_SEC;
 // MARK: - Shared state
 
 static MemorySettingsInterface s_settings;
+static MemorySettingsInterface s_secrets;
 static bool s_settings_initialized = false;
+
+static std::mutex s_achievement_handler_mutex;
+static void (^s_achievement_handler)(NSDictionary<NSString*, id>*) = nil;
 
 static std::mutex s_task_mutex;
 static std::condition_variable s_task_cv;
@@ -331,6 +336,18 @@ static void SetString(const char* section, const char* key, const char* value)
 	return self;
 }
 
+- (void)setAchievementEventHandler:(void (^)(NSDictionary<NSString*, id>*))achievementEventHandler
+{
+	std::lock_guard lock(s_achievement_handler_mutex);
+	s_achievement_handler = [achievementEventHandler copy];
+}
+
+- (void (^)(NSDictionary<NSString*, id>*))achievementEventHandler
+{
+	std::lock_guard lock(s_achievement_handler_mutex);
+	return s_achievement_handler;
+}
+
 - (void)setSettingValue:(NSString*)value section:(NSString*)section key:(NSString*)key
 {
 	const auto entry = std::make_pair(std::string(section.UTF8String), std::string(key.UTF8String));
@@ -565,6 +582,8 @@ static void StoreWindowInfo(PCSX2MetalView* view)
 		ImGuiManager::SetFonts({font});
 
 		Host::Internal::SetBaseSettingsLayer(&s_settings);
+		// Login stores the API token here. Memory only; AchievementsUser remains the source of truth.
+		Host::Internal::SetSecretsSettingsLayer(&s_secrets);
 		VMManager::SetDefaultSettings(s_settings, true, true, true, true, true);
 		s_settings_initialized = true;
 	}
@@ -762,6 +781,9 @@ static void StoreWindowInfo(PCSX2MetalView* view)
 	return [self runBlocking:[filename]() {
 		if (!VMManager::HasValidVM())
 			return false;
+		// Load is already rejected while hardcore is active. Refuse the write too, so a later softcore session cannot restore it.
+		if (Achievements::IsHardcoreModeActive())
+			return false;
 
 		bool success = true;
 		VMManager::SaveState(filename.c_str(), false, false, [&success](const std::string& message) {
@@ -793,7 +815,7 @@ static void StoreWindowInfo(PCSX2MetalView* view)
 
 - (void)setButton:(PCSX2Button)button pressed:(BOOL)pressed port:(NSInteger)port
 {
-	if (port < 0 || port >= static_cast<NSInteger>(PAD_PORTS) || button < 0 || button > PCSX2ButtonR3)
+	if (port < 0 || port >= static_cast<NSInteger>(PAD_PORTS) || button < 0 || button > PCSX2ButtonAnalog)
 		return;
 	s_pad_state[port][button].store(pressed ? 1.0f : 0.0f, std::memory_order_relaxed);
 	s_pad_dirty.store(true, std::memory_order_release);
@@ -1103,6 +1125,166 @@ void Host::RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool def
 	});
 }
 
+std::string Host::GetHTTPUserAgent()
+{
+	NSString* version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+	if (version.length == 0)
+		version = @"0";
+	const NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
+	NSString* agent = [NSString stringWithFormat:@"ManicEMU/%@ (iOS %ld.%ld)", version, (long)os.majorVersion, (long)os.minorVersion];
+	return std::string(agent.UTF8String);
+}
+
+static NSString* AchievementUTF8(const char* text)
+{
+	if (!text)
+		return nil;
+	return [NSString stringWithUTF8String:text];
+}
+
+static void SetAchievementString(NSMutableDictionary* payload, NSString* key, const char* text)
+{
+	if (NSString* value = AchievementUTF8(text))
+		payload[key] = value;
+}
+
+static BOOL AchievementBadgeIsPlaceholder(const rc_client_achievement_t* achievement)
+{
+	return achievement && std::strcmp(achievement->badge_name, "00000") == 0;
+}
+
+static void FillAchievementPayload(NSMutableDictionary* payload, const rc_client_achievement_t* achievement)
+{
+	if (!achievement)
+		return;
+
+	SetAchievementString(payload, @"title", achievement->title);
+	SetAchievementString(payload, @"description", achievement->description);
+	payload[@"badgeName"] = [NSString stringWithUTF8String:achievement->badge_name] ?: @"";
+	payload[@"measuredProgress"] = [NSString stringWithUTF8String:achievement->measured_progress] ?: @"";
+	payload[@"measuredPercent"] = @(achievement->measured_percent);
+	payload[@"id"] = @(achievement->id);
+	payload[@"points"] = @(achievement->points);
+	if (achievement->unlock_time)
+		payload[@"unlockTime"] = @(static_cast<double>(achievement->unlock_time));
+	payload[@"state"] = @(achievement->state);
+	payload[@"bucket"] = @(achievement->bucket);
+	payload[@"unlocked"] = @(achievement->unlocked != 0);
+	payload[@"rarity"] = @(achievement->rarity);
+	payload[@"rarityHardcore"] = @(achievement->rarity_hardcore);
+	payload[@"type"] = @(achievement->type);
+
+	char url[256];
+	if (rc_client_achievement_get_image_url(achievement, RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED, url, sizeof(url)) == RC_OK)
+	{
+		SetAchievementString(payload, @"unlockedBadgeUrl", url);
+		SetAchievementString(payload, @"activeBadgeUrl", url);
+	}
+}
+
+static void DeliverAchievementEvent(NSDictionary<NSString*, id>* event)
+{
+	if (!event)
+		return;
+
+	void (^handler)(NSDictionary<NSString*, id>*) = nil;
+	{
+		std::lock_guard lock(s_achievement_handler_mutex);
+		handler = s_achievement_handler;
+	}
+	if (!handler)
+		return;
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		handler(event);
+	});
+}
+
+static NSDictionary<NSString*, id>* AchievementEventPayload(const rc_client_event_t* event)
+{
+	NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+	switch (event->type)
+	{
+		case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
+			if (!event->achievement || AchievementBadgeIsPlaceholder(event->achievement))
+				return nil;
+			payload[@"kind"] = @"unlock";
+			FillAchievementPayload(payload, event->achievement);
+			break;
+
+		case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_SHOW:
+		case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_UPDATE:
+			if (!event->achievement || AchievementBadgeIsPlaceholder(event->achievement))
+				return nil;
+			payload[@"kind"] = event->type == RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_SHOW ? @"progressShow" : @"progressUpdate";
+			payload[@"show"] = @YES;
+			FillAchievementPayload(payload, event->achievement);
+			break;
+
+		case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_HIDE:
+			payload[@"kind"] = @"progressHide";
+			payload[@"show"] = @NO;
+			break;
+
+		case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW:
+		case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_HIDE:
+			if (!event->achievement || AchievementBadgeIsPlaceholder(event->achievement))
+				return nil;
+			payload[@"kind"] = event->type == RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW ? @"challengeShow" : @"challengeHide";
+			payload[@"show"] = @(event->type == RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW);
+			FillAchievementPayload(payload, event->achievement);
+			break;
+
+		case RC_CLIENT_EVENT_GAME_COMPLETED:
+			payload[@"kind"] = @"completion";
+			break;
+
+		case RC_CLIENT_EVENT_SERVER_ERROR:
+			payload[@"kind"] = @"serverError";
+			payload[@"message"] = AchievementUTF8(event->server_error ? event->server_error->error_message : nullptr) ?: @"RetroAchievements Server Error";
+			break;
+
+		case RC_CLIENT_EVENT_LEADERBOARD_STARTED:
+		case RC_CLIENT_EVENT_LEADERBOARD_FAILED:
+		case RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED:
+			if (!event->leaderboard)
+				return nil;
+			payload[@"kind"] = @"leaderboard";
+			// The app treats a missing phase as a new attempt, matching the libretro notification.
+			if (event->type == RC_CLIENT_EVENT_LEADERBOARD_FAILED)
+				payload[@"phase"] = @"failed";
+			else if (event->type == RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED)
+				payload[@"phase"] = @"submitted";
+			else
+				payload[@"phase"] = @"started";
+			SetAchievementString(payload, @"title", event->leaderboard->title);
+			SetAchievementString(payload, @"description", event->leaderboard->description);
+			if (event->type == RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED)
+				SetAchievementString(payload, @"trackerValue", event->leaderboard->tracker_value);
+			break;
+
+		case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_SHOW:
+		case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_HIDE:
+		case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_UPDATE:
+			if (!event->leaderboard_tracker)
+				return nil;
+			if (event->type == RC_CLIENT_EVENT_LEADERBOARD_TRACKER_HIDE)
+				payload[@"kind"] = @"trackerHide";
+			else if (event->type == RC_CLIENT_EVENT_LEADERBOARD_TRACKER_UPDATE)
+				payload[@"kind"] = @"trackerUpdate";
+			else
+				payload[@"kind"] = @"trackerShow";
+			payload[@"id"] = @(event->leaderboard_tracker->id);
+			payload[@"show"] = @(event->type != RC_CLIENT_EVENT_LEADERBOARD_TRACKER_HIDE);
+			SetAchievementString(payload, @"display", event->leaderboard_tracker->display);
+			break;
+
+		default:
+			return nil;
+	}
+	return payload;
+}
+
 void Host::OnAchievementsLoginSuccess(const char* username, u32 points, u32 sc_points, u32 unread_messages)
 {
 }
@@ -1113,10 +1295,42 @@ void Host::OnAchievementsLoginRequested(Achievements::LoginRequestReason reason)
 
 void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 {
+	// Enabling hardcore still requires a reset. Only a live disable needs the app to drop its session flag.
+	if (enabled)
+		return;
+
+	NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+	payload[@"kind"] = @"hardcoreDisabled";
+	DeliverAchievementEvent(payload);
 }
 
 void Host::OnAchievementsRefreshed()
 {
+}
+
+void Host::OnAchievementsClientEvent(const rc_client_event_t* event)
+{
+	if (!event)
+		return;
+	// Copy strings now. The rcheevos pointers are only valid for this call.
+	DeliverAchievementEvent(AchievementEventPayload(event));
+}
+
+void Host::OnAchievementsGameLoaded(const std::string& title, const std::string& badge_url, const Achievements::GameSummary& summary)
+{
+	NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+	payload[@"kind"] = @"summary";
+	if (!title.empty())
+		payload[@"title"] = [NSString stringWithUTF8String:title.c_str()];
+	if (!badge_url.empty())
+		payload[@"badgeUrl"] = [NSString stringWithUTF8String:badge_url.c_str()];
+	payload[@"coreAchievementsNum"] = @(summary.num_core_achievements);
+	payload[@"unofficialAchievementsNum"] = @(summary.num_unofficial_achievements);
+	payload[@"unlockedAchievementsNum"] = @(summary.num_unlocked_achievements);
+	payload[@"unsupportedAchievementsNum"] = @(summary.num_unsupported_achievements);
+	payload[@"corePoints"] = @(summary.points_core);
+	payload[@"unlockedPoints"] = @(summary.points_unlocked);
+	DeliverAchievementEvent(payload);
 }
 
 bool Host::InBatchMode()

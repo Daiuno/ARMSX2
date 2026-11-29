@@ -7,6 +7,7 @@ set(PCSX2_IOS_PUBLIC_HEADERS
 
 add_library(pcsx2-ios SHARED
 	PCSX2Core.mm
+	HTTPDownloaderNSURL.mm
 	IOSAudioStream.cpp
 	IOSAudioStream.h
 	IOSStubs.cpp
@@ -16,6 +17,7 @@ add_library(pcsx2-ios SHARED
 target_include_directories(pcsx2-ios PRIVATE
 	"${CMAKE_BINARY_DIR}/common/include"
 	"${CMAKE_SOURCE_DIR}/pcsx2"
+	"${CMAKE_SOURCE_DIR}/3rdparty/rcheevos/include"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
@@ -28,7 +30,7 @@ target_link_libraries(pcsx2-ios PRIVATE
 	"-framework AudioToolbox"
 )
 
-set_source_files_properties(PCSX2Core.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(PCSX2Core.mm HTTPDownloaderNSURL.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 fixup_file_properties(pcsx2-ios)
 
 set_target_properties(pcsx2-ios PROPERTIES

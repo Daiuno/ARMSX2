@@ -829,6 +829,12 @@ void Achievements::FrameUpdate()
 
 void Achievements::ClientEventHandler(const rc_client_event_t* event, rc_client_t* client)
 {
+	if (!event)
+		return;
+
+	// The iOS host turns these into the app's achievement notifications. ImGui toasts stay off there.
+	Host::OnAchievementsClientEvent(event);
+
 	switch (event->type)
 	{
 		case RC_CLIENT_EVENT_RESET:
@@ -1095,6 +1101,15 @@ void Achievements::ClientLoadGameCallback(int result, const char* error_message,
 
 	UpdateGameSummary();
 	DisplayAchievementSummary();
+
+	Achievements::GameSummary summary = {};
+	summary.num_core_achievements = s_game_summary.num_core_achievements;
+	summary.num_unofficial_achievements = s_game_summary.num_unofficial_achievements;
+	summary.num_unlocked_achievements = s_game_summary.num_unlocked_achievements;
+	summary.num_unsupported_achievements = s_game_summary.num_unsupported_achievements;
+	summary.points_core = s_game_summary.points_core;
+	summary.points_unlocked = s_game_summary.points_unlocked;
+	Host::OnAchievementsGameLoaded(s_game_title, s_game_icon_url, summary);
 
 	Host::OnAchievementsRefreshed();
 }

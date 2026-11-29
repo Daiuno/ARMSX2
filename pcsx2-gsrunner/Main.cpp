@@ -358,6 +358,16 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 	// noop
 }
 
+void Host::OnAchievementsClientEvent(const rc_client_event_t*)
+{
+	// noop
+}
+
+void Host::OnAchievementsGameLoaded(const std::string&, const std::string&, const Achievements::GameSummary&)
+{
+	// noop
+}
+
 void Host::OnAchievementsRefreshed()
 {
 	// noop

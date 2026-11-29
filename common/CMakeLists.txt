@@ -219,7 +219,7 @@ if (USE_GCC AND CMAKE_INTERPROCEDURAL_OPTIMIZATION)
 endif()
 
 if(NOT WIN32 AND NOT IOS)
-	# libcurl-based HTTPDownloader (iOS: pcsx2-ios provides a null factory)
+	# libcurl-based HTTPDownloader (iOS uses NSURLSession in pcsx2-ios)
 	target_sources(common PRIVATE
 		HTTPDownloaderCurl.cpp
 		HTTPDownloaderCurl.h

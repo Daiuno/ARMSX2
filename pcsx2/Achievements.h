@@ -123,6 +123,17 @@ namespace Achievements
 	/// Should be called with the lock held.
 	const std::string& GetGameTitle();
 
+	/// Counts copied out of the loaded game so the host can show the start summary.
+	struct GameSummary
+	{
+		u32 num_core_achievements;
+		u32 num_unofficial_achievements;
+		u32 num_unlocked_achievements;
+		u32 num_unsupported_achievements;
+		u32 points_core;
+		u32 points_unlocked;
+	};
+
 	/// Returns the logged-in user name.
 	const char* GetLoggedInUserName();
 
@@ -166,6 +177,8 @@ namespace Achievements
 #endif
 } // namespace Achievements
 
+struct rc_client_event_t;
+
 /// Functions implemented in the frontend.
 namespace Host
 {
@@ -181,4 +194,10 @@ namespace Host
 
 	/// Called whenever hardcore mode is toggled.
 	void OnAchievementsHardcoreModeChanged(bool enabled);
+
+	/// Every rcheevos client event. Pointers inside `event` are only valid for this call.
+	void OnAchievementsClientEvent(const rc_client_event_t* event);
+
+	/// A RetroAchievements game finished loading. Fired once per successful load, not on rich presence updates.
+	void OnAchievementsGameLoaded(const std::string& title, const std::string& badge_url, const Achievements::GameSummary& summary);
 } // namespace Host

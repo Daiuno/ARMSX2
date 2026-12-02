@@ -1,0 +1,10 @@
+prefix=/Volumes/Developer/Projects/ManicEMU/CoresSources/pcsx2/deps-tvos
+exec_prefix=/Volumes/Developer/Projects/ManicEMU/CoresSources/pcsx2/deps-tvos
+libdir=/Volumes/Developer/Projects/ManicEMU/CoresSources/pcsx2/deps-tvos/lib
+includedir=/Volumes/Developer/Projects/ManicEMU/CoresSources/pcsx2/deps-tvos/include
+
+Name: libjpeg
+Description: A SIMD-accelerated JPEG codec that provides the libjpeg API
+Version: 3.2.0
+Libs: -L${libdir} -ljpeg
+Cflags: -I${includedir}

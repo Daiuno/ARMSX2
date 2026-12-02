@@ -1091,7 +1091,7 @@ bool GSDeviceMTL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 #if TARGET_OS_IPHONE
 	// BC formats only exist on M-series iPads; texture replacement packs fall back to RGBA elsewhere.
 	bool bc_textures = false;
-	if (@available(iOS 16.4, *))
+	if (@available(iOS 16.4, tvOS 16.4, *))
 		bc_textures = [m_dev.dev supportsBCTextureCompression];
 	m_features.dxt_textures = bc_textures;
 	m_features.bptc_textures = bc_textures;
@@ -2193,7 +2193,7 @@ void GSDeviceMTL::MRESetSampler(SamplerSelector sel)
 static void textureBarrier(id<MTLRenderCommandEncoder> enc)
 {
 #if TARGET_OS_IPHONE
-	if (@available(iOS 16.0, *))
+	if (@available(iOS 16.0, tvOS 16.0, *))
 		[enc memoryBarrierWithScope:MTLBarrierScopeTextures
 		                afterStages:MTLRenderStageFragment
 		               beforeStages:MTLRenderStageFragment];

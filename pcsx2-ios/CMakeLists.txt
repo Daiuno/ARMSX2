@@ -33,10 +33,16 @@ target_link_libraries(pcsx2-ios PRIVATE
 set_source_files_properties(PCSX2Core.mm HTTPDownloaderNSURL.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 fixup_file_properties(pcsx2-ios)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+	set(PCSX2_FRAMEWORK_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info-tvos.plist")
+else()
+	set(PCSX2_FRAMEWORK_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist")
+endif()
+
 set_target_properties(pcsx2-ios PROPERTIES
 	FRAMEWORK TRUE
 	OUTPUT_NAME PCSX2
-	MACOSX_FRAMEWORK_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist"
+	MACOSX_FRAMEWORK_INFO_PLIST "${PCSX2_FRAMEWORK_PLIST}"
 	PUBLIC_HEADER "${PCSX2_IOS_PUBLIC_HEADERS}"
 	INSTALL_NAME_DIR "@rpath"
 	BUILD_WITH_INSTALL_NAME_DIR TRUE
@@ -47,7 +53,15 @@ target_link_options(pcsx2-ios PRIVATE
 	"LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/PCSX2.exp"
 )
 
-# Metal shader library. iOS 15 is the minimum target, so Metal 2.3 is always available.
+# Metal shader library. Minimum OS is 15, so Metal 2.3 is always available.
+# tvOS uses the same language version with an appletvos target.
+if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+	set(PCSX2_METAL_SDK appletvos)
+	set(PCSX2_METAL_TARGET air64-apple-tvos15.0)
+else()
+	set(PCSX2_METAL_SDK iphoneos)
+	set(PCSX2_METAL_TARGET air64-apple-ios15.0)
+endif()
 get_property(PCSX2_METAL_SHADERS GLOBAL PROPERTY PCSX2_METAL_SHADERS)
 set(PCSX2_IOS_METAL_AIR)
 foreach(shader IN LISTS PCSX2_METAL_SHADERS)
@@ -55,7 +69,7 @@ foreach(shader IN LISTS PCSX2_METAL_SHADERS)
 	get_filename_component(shader_dir "${shader_out}" DIRECTORY)
 	add_custom_command(OUTPUT "${shader_out}"
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${shader_dir}"
-		COMMAND xcrun -sdk iphoneos metal -ffast-math -std=ios-metal2.3 -target air64-apple-ios15.0
+		COMMAND xcrun -sdk ${PCSX2_METAL_SDK} metal -ffast-math -std=ios-metal2.3 -target ${PCSX2_METAL_TARGET}
 			-o "${shader_out}" -c "${CMAKE_SOURCE_DIR}/pcsx2/${shader}"
 		DEPENDS "${CMAKE_SOURCE_DIR}/pcsx2/${shader}"
 			"${CMAKE_SOURCE_DIR}/pcsx2/GS/Renderers/Metal/GSMTLSharedHeader.h"
@@ -66,7 +80,7 @@ endforeach()
 
 set(PCSX2_IOS_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/Metal23.metallib")
 add_custom_command(OUTPUT "${PCSX2_IOS_METALLIB}"
-	COMMAND xcrun -sdk iphoneos metallib -o "${PCSX2_IOS_METALLIB}" ${PCSX2_IOS_METAL_AIR}
+	COMMAND xcrun -sdk ${PCSX2_METAL_SDK} metallib -o "${PCSX2_IOS_METALLIB}" ${PCSX2_IOS_METAL_AIR}
 	DEPENDS ${PCSX2_IOS_METAL_AIR}
 )
 add_custom_target(pcsx2-ios-metallib DEPENDS "${PCSX2_IOS_METALLIB}")

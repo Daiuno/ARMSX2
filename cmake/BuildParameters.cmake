@@ -15,8 +15,8 @@ option(PACKAGE_MODE "Use this option to ease packaging of PCSX2 (developer/distr
 option(BUNDLE_EMOJI_FONT "Bundles Noto Color Emoji for systems whose system emoji font isn't usable by freetype" ON)
 option(POSITION_INDEPENDENT_CODE "Generate position-independent code. It is recommended that you leave this on." ON)
 
-# iOS ships the core as a framework driven by a native frontend: Metal only,
-# no Qt, no desktop test harnesses.
+# iOS and tvOS ship the core as a framework driven by a native frontend: Metal only,
+# no Qt, no desktop test harnesses. tvOS sets IOS as well so the performance paths match.
 if(IOS)
 	set(ENABLE_QT_UI OFF CACHE BOOL "" FORCE)
 	set(ENABLE_TESTS OFF CACHE BOOL "" FORCE)
@@ -24,6 +24,9 @@ if(IOS)
 	set(USE_VULKAN OFF CACHE BOOL "" FORCE)
 	set(USE_OPENGL OFF CACHE BOOL "" FORCE)
 	list(APPEND PCSX2_DEFS PCSX2_IOS=1)
+	if(TVOS)
+		list(APPEND PCSX2_DEFS PCSX2_TVOS=1)
+	endif()
 endif()
 
 #-------------------------------------------------------------------------------

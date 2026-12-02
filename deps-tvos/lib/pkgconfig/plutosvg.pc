@@ -1,0 +1,12 @@
+prefix=${pcfiledir}/../../
+includedir=${prefix}/include
+libdir=${prefix}/lib
+
+Name: PlutoSVG
+Description: Tiny SVG rendering library in C
+Version: 0.0.8
+
+Requires: plutovg freetype2 >= 2.12
+Cflags: -I${includedir}/plutosvg -DPLUTOSVG_BUILD_STATIC -DPLUTOSVG_HAS_FREETYPE
+Libs: -L${libdir} -lplutosvg
+Libs.private: -lm

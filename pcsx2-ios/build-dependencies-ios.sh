@@ -1,9 +1,11 @@
 #!/bin/bash
-# Builds the third-party libraries the PCSX2 core needs as static iOS arm64
+# Builds the third-party libraries the PCSX2 core needs as static arm64
 # archives. Versions and checksums track .github/workflows/scripts/macos/
-# build-dependencies-universal.sh so the iOS core links what upstream tests.
-# SDL3, FFmpeg, Qt, MoltenVK and shaderc are intentionally absent: the iOS
+# build-dependencies-universal.sh so the core links what upstream tests.
+# SDL3, FFmpeg, Qt, MoltenVK and shaderc are intentionally absent: the mobile
 # frontend supplies input, uses Metal only, and stubs video capture.
+# Defaults target iOS. tvOS sets DEPS_CMAKE_SYSTEM_NAME, DEPS_CMAKE_OSX_SYSROOT,
+# DEPS_DEPLOYMENT_TARGET and DEPS_BUILD_DIR before calling this script.
 
 set -e
 
@@ -20,6 +22,9 @@ if [ "${INSTALLDIR:0:1}" != "/" ]; then
 fi
 
 : "${IOS_DEPLOYMENT_TARGET:=15.0}"
+: "${DEPS_CMAKE_SYSTEM_NAME:=iOS}"
+: "${DEPS_CMAKE_OSX_SYSROOT:=iphoneos}"
+: "${DEPS_DEPLOYMENT_TARGET:=$IOS_DEPLOYMENT_TARGET}"
 : "${DEPS_BUILD_DIR:=$SCRIPTDIR/../deps-build-ios}"
 
 FREETYPE=2.14.3
@@ -42,11 +47,11 @@ export PKG_CONFIG_PATH="$INSTALLDIR/lib/pkgconfig"
 CMAKE_COMMON=(
 	-G Ninja
 	-DCMAKE_BUILD_TYPE=Release
-	-DCMAKE_SYSTEM_NAME=iOS
+	-DCMAKE_SYSTEM_NAME="$DEPS_CMAKE_SYSTEM_NAME"
 	-DCMAKE_SYSTEM_PROCESSOR=aarch64
 	-DCMAKE_OSX_ARCHITECTURES=arm64
-	-DCMAKE_OSX_SYSROOT=iphoneos
-	-DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET"
+	-DCMAKE_OSX_SYSROOT="$DEPS_CMAKE_OSX_SYSROOT"
+	-DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPS_DEPLOYMENT_TARGET"
 	-DCMAKE_POSITION_INDEPENDENT_CODE=ON
 	-DCMAKE_C_FLAGS="-fvisibility=hidden"
 	-DCMAKE_CXX_FLAGS="-fvisibility=hidden -fvisibility-inlines-hidden"

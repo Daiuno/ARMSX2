@@ -11,6 +11,13 @@ function(detect_operating_system)
 
 	if(WIN32)
 		message(STATUS "Building for Windows.")
+	elseif(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+		# Same core as iOS (PCSX2_IOS, Metal, interpreter). TVOS only marks the host SDK.
+		message(STATUS "Building for tvOS.")
+		set(IOS TRUE)
+		set(IOS TRUE PARENT_SCOPE)
+		set(TVOS TRUE)
+		set(TVOS TRUE PARENT_SCOPE)
 	elseif(APPLE AND NOT IOS)
 		message(STATUS "Building for MacOS.")
 	elseif(IOS)

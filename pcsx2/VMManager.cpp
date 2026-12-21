@@ -57,6 +57,7 @@
 #include "USB/USB.h"
 #include "Vif_Dynarec.h"
 #include "VMManager.h"
+#include "VUThreaded.h"
 #include "ps2/BiosTools.h"
 #include "DEV9/ACATA.h"
 #include "DEV9/ACATAPI.h"
@@ -3170,17 +3171,27 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 		return;
 	}
 
+	std::fprintf(stderr, "@@SAVE@@ begin iop_mode=%d\n", static_cast<int>(IopThread::GetMode()));
+	std::fflush(stderr);
 	IopThread::VmHold iop_hold;
+	std::fprintf(stderr, "@@SAVE@@ iop-held\n");
+	std::fflush(stderr);
 
 	Error error;
 	std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&error);
 	if (!elist)
 	{
+		std::fprintf(stderr, "@@SAVE@@ download failed: %s\n", error.GetDescription().c_str());
+		std::fflush(stderr);
 		error_callback(error.GetDescription());
 		return;
 	}
+	std::fprintf(stderr, "@@SAVE@@ downloaded bytes=%zu\n", elist->GetBuffer().size());
+	std::fflush(stderr);
 
 	std::unique_ptr<SaveStateScreenshotData> screenshot = SaveState_SaveScreenshot();
+	std::fprintf(stderr, "@@SAVE@@ screenshot %s\n", screenshot ? "ok" : "none");
+	std::fflush(stderr);
 
 	if (FileSystem::FileExists(filename) && backup_old_state)
 	{
@@ -3197,6 +3208,8 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 
 	if (zip_on_thread)
 	{
+		std::fprintf(stderr, "@@SAVE@@ zip queued\n");
+		std::fflush(stderr);
 		// lock order here is important; the thread could exit before we resume here.
 		std::unique_lock lock(s_save_state_threads_mutex);
 		s_save_state_threads.emplace_back(&VMManager::ZipSaveStateOnThread, std::move(elist), std::move(screenshot),
@@ -3204,8 +3217,12 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	}
 	else
 	{
+		std::fprintf(stderr, "@@SAVE@@ zip begin\n");
+		std::fflush(stderr);
 		ZipSaveState(
 			std::move(elist), std::move(screenshot), filename, slot_for_message, std::move(error_callback));
+		std::fprintf(stderr, "@@SAVE@@ zip end\n");
+		std::fflush(stderr);
 	}
 
 	Host::OnSaveStateSaved(filename);
@@ -3380,6 +3397,8 @@ void VMManager::SaveState(
 {
 	if (MemcardBusy::IsBusy())
 	{
+		std::fprintf(stderr, "@@SAVE@@ cancelled memcard-busy\n");
+		std::fflush(stderr);
 		error_callback(TRANSLATE_STR("VMManager",
 			"The memory card is busy, so the state save operation has been cancelled to prevent data loss."));
 		return;
@@ -4144,6 +4163,9 @@ void VMManager::InitializeCPUProviders()
 	if (!SysMemory::HasCodeMemory())
 	{
 		Console.Warning("Executable code memory is unavailable; skipping recompiler provider initialization");
+		// VUThreaded already speaks the MTVU gif path. The thread has to exist or every
+		// VU1 program runs on the EE thread and gameplay stays bound to one core.
+		vu1Thread.Open();
 		return;
 	}
 
@@ -4244,20 +4266,20 @@ void VMManager::ClampRuntimeConfigToAvailableCPUProviders()
 		EmuConfig.Cpu.Recompiler.EnableIOP ||
 		EmuConfig.Cpu.Recompiler.EnableVU0 ||
 		EmuConfig.Cpu.Recompiler.EnableVU1 ||
-		EmuConfig.Cpu.Recompiler.EnableFastmem ||
-		EmuConfig.Speedhacks.vuThread;
+		EmuConfig.Cpu.Recompiler.EnableFastmem;
 
 	EmuConfig.Cpu.Recompiler.EnableEE = false;
 	EmuConfig.Cpu.Recompiler.EnableIOP = false;
 	EmuConfig.Cpu.Recompiler.EnableVU0 = false;
 	EmuConfig.Cpu.Recompiler.EnableVU1 = false;
 	EmuConfig.Cpu.Recompiler.EnableFastmem = false;
-	EmuConfig.Speedhacks.vuThread = false;
+	// vuThread stays as set. VUThreaded and the interpreter XGKICK path do not need
+	// executable code memory; clearing it pinned every VU1 program to the EE thread.
 
 	if (was_using_recompiler)
 	{
 		Console.Warning(
-			"Executable code memory is unavailable; using EE, IOP, VU0, and VU1 interpreters with fastmem and MTVU disabled");
+			"Executable code memory is unavailable; using EE, IOP, VU0, and VU1 interpreters with fastmem disabled");
 	}
 }
 
@@ -4574,8 +4596,21 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 
 	// The IOP thread mode may have changed with the rest.
 	IopThread::OnCpuConfigChanged();
+	std::fprintf(stderr,
+		"@@CPU_LIVE@@ fast_interp=%d ee=%d vu1=%d mtvu=%d vu_threaded=%d iop_set=%d iop_mode=%d ee_rate=%d ee_skip=%d perf=%u\n",
+		EmuConfig.Cpu.Recompiler.EnableFastInterp ? 1 : 0,
+		EmuConfig.Cpu.Recompiler.EnableEE ? 1 : 0,
+		EmuConfig.Cpu.Recompiler.EnableVU1 ? 1 : 0,
+		EmuConfig.Speedhacks.vuThread ? 1 : 0,
+		VUThreaded::IsActive() ? 1 : 0,
+		EmuConfig.Speedhacks.iopThread ? 1 : 0,
+		static_cast<int>(IopThread::GetMode()),
+		static_cast<int>(EmuConfig.Speedhacks.EECycleRate),
+		static_cast<int>(EmuConfig.Speedhacks.EECycleSkip),
+		Internal::GetPerformanceCoreCount());
+	std::fflush(stderr);
 
-	vif1MtvuChanged(old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread);
+	vif1MtvuChanged((old_config.Cpu.Recompiler.EnableVU1 || old_config.Cpu.Recompiler.EnableFastInterp) && old_config.Speedhacks.vuThread);
 
 	// The VU program cache toggle (EnableVUProgramCache, and EnableVUAot, which
 	// turns the cache on) is picked up by the mVUreset that ClearCPUExecutionCaches

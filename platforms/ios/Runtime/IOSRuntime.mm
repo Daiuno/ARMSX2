@@ -2,18 +2,21 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // Set SDL_MAIN_HANDLED to prevent SDL from redefining main()
+#ifndef ARMSX2_FRAMEWORK
 #define SDL_MAIN_HANDLED
-
-
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL_metal.h>
+#endif
 #import <GameController/GameController.h>
 
 // SwiftUI integration — Xcode names the generated header after the Swift module.
+// ARMSX2.framework has no Swift module.
 #import <MetalKit/MetalKit.h>
+#ifndef ARMSX2_FRAMEWORK
 #import "ARMSX2iOS-Swift.h"
 #import <SwiftUI/SwiftUI.h>
+#endif
 
 // ... other includes ...
 #include <unistd.h>
@@ -209,7 +212,12 @@ extern "C" void ARMSX2_PostEmulationOnlyStartupReady(void)
 std::atomic<bool> s_captureMode{false};
 std::atomic<int>  s_capturedButton{-1};
 
-// Default mapping: PS2 index → SDL_GamepadButton
+// Default mapping: PS2 index → SDL_GamepadButton. The framework build has no SDL headers,
+// so it uses the same numeric values (SDL_GamepadButton is a dense enum from 0).
+#ifdef ARMSX2_FRAMEWORK
+int s_buttonMap[ARMSX2_GAMEPAD_MAPPING_COUNT] = { 11, 12, 13, 14, 0, 1, 2, 3, 9, 10, -1, -1, 6, 4, 7, 8, -1 };
+const int s_defaultMap[ARMSX2_GAMEPAD_MAPPING_COUNT] = { 11, 12, 13, 14, 0, 1, 2, 3, 9, 10, -1, -1, 6, 4, 7, 8, -1 };
+#else
 int s_buttonMap[ARMSX2_GAMEPAD_MAPPING_COUNT] = {
     SDL_GAMEPAD_BUTTON_DPAD_UP,        // 0  PAD_UP
     SDL_GAMEPAD_BUTTON_DPAD_DOWN,      // 1  PAD_DOWN
@@ -240,6 +248,7 @@ const int s_defaultMap[ARMSX2_GAMEPAD_MAPPING_COUNT] = {
     SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
     -1,
 };
+#endif
 
 #pragma mark - View controllers & render-view glue
 // View controller references for background color switching. They stay

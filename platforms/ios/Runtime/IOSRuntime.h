@@ -159,3 +159,19 @@ void ARMSX2SessionDiagnosticsStop();
 void ARMSX2ApplyJITScriptProtocol(const char* reason);
 void ARMSX2ApplyIOSMultitapConfig(const char* reason);
 void ARMSX2DisableRetroAchievementsHardcoreForIOS(SettingsInterface* si, const char* reason);
+#ifdef ARMSX2_FRAMEWORK
+// ---------------------------------------------------------------------------
+// ARMSX2.framework host hooks, implemented by Framework/PCSX2Core.mm.
+// The framework has no SDL window and no SwiftUI layer; these replace them.
+// ---------------------------------------------------------------------------
+#include <string_view>
+struct WindowInfo;
+// Render view snapshot taken on the main thread, so the GS thread never waits on UIKit.
+bool ARMSX2FrameworkGetWindowInfo(WindowInfo* wi);
+void ARMSX2FrameworkOnVMStarted();
+void ARMSX2FrameworkOnVMPaused();
+void ARMSX2FrameworkOnVMResumed();
+void ARMSX2FrameworkReportError(std::string_view title, std::string_view message);
+// Pushes the host's virtual pad state into the pads. CPU thread only.
+void ARMSX2FrameworkApplyPadInput();
+#endif

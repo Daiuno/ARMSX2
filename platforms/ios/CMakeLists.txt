@@ -17,7 +17,7 @@ set(ARMSX2_VERSION_PATCH 0)
 set(ARMSX2_VERSION "${ARMSX2_VERSION_MAJOR}.${ARMSX2_VERSION_MINOR}.${ARMSX2_VERSION_PATCH}")
 set(ARMSX2_BUILD_NUMBER 261)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
 	set(CMAKE_C_COMPILER_WORKS 1)
 	set(CMAKE_CXX_COMPILER_WORKS 1)
 
@@ -43,7 +43,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	set(CMAKE_OSX_DEPLOYMENT_TARGET "${ARMSX2_IOS_DEPLOYMENT_TARGET}" CACHE STRING "Minimum iOS deployment target" FORCE)
 	set(ARMSX2_MACOS_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum Mac Catalyst deployment target")
 	option(ARMSX2_CORE_ONLY "Build only the core libraries (set by scripts/build-ios-core.sh)" OFF)
-	if(ARMSX2_CORE_ONLY AND ARMSX2_MAC_CATALYST)
+	option(ARMSX2_FRAMEWORK "With ARMSX2_CORE_ONLY on a device SDK, also build ARMSX2.framework (PCSX2Core API)" OFF)
+	if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+		set(CMAKE_OSX_SYSROOT "appletvos")
+	elseif(ARMSX2_CORE_ONLY AND ARMSX2_MAC_CATALYST)
 		set(CMAKE_OSX_SYSROOT "macosx")
 	elseif(ARMSX2_REAL_DEVICE OR ARMSX2_MAC_CATALYST)
 		set(CMAKE_OSX_SYSROOT "iphoneos")
@@ -68,7 +71,7 @@ project(ARMSX2iOS VERSION ${ARMSX2_VERSION} LANGUAGES C CXX)
 
 add_compile_definitions(ARMSX2_VERSION_STR="${ARMSX2_VERSION}")
 
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
 	set(_M_ARM64 TRUE)
 	set(_M_X86 FALSE)
 	set(CMAKE_HOST_SYSTEM_PROCESSOR "arm64")
@@ -113,6 +116,12 @@ detect_compiler()
 include(BuildParameters)
 
 if(ARMSX2_CORE_ONLY)
+	# The framework build must not link SDL. Set this before SearchForStuff adds it.
+	if(ARMSX2_FRAMEWORK)
+		set(PCSX2_ENABLE_SDL OFF CACHE BOOL "Link SDL3 for audio, gamepads and USB force feedback" FORCE)
+	else()
+		set(PCSX2_ENABLE_SDL ON CACHE BOOL "Link SDL3 for audio, gamepads and USB force feedback" FORCE)
+	endif()
 	include(SearchForStuff)
 
 	# Must be done after SearchForStuff
@@ -135,7 +144,9 @@ if(ARMSX2_CORE_ONLY)
 	# time the link block below runs.
 	block(PROPAGATE ARMSX2_HAVE_LIBRASHADER)
 		set(CMAKE_OSX_SYSROOT "${ARMSX2_OSX_SDK}")
-		add_subdirectory(3rdparty/librashader)
+		if(NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+			add_subdirectory(3rdparty/librashader)
+		endif()
 	endblock()
 
 	# On PCSX2_FLAGS, not PCSX2, so every core target that links the interface sees it.
@@ -167,7 +178,10 @@ if(ARMSX2_CORE_ONLY)
 	add_dependencies(PCSX2 armsx2_ra_ua_stamp)
 
 	add_custom_target(armsx2_core_libs)
-	add_dependencies(armsx2_core_libs PCSX2 SDL3-static armsx2_svnrev armsx2_ra_ua_stamp)
+	add_dependencies(armsx2_core_libs PCSX2 armsx2_svnrev armsx2_ra_ua_stamp)
+	if(TARGET SDL3-static)
+		add_dependencies(armsx2_core_libs SDL3-static)
+	endif()
 	if(ARMSX2_HAVE_LIBRASHADER)
 		add_dependencies(armsx2_core_libs librashader_cargo)
 	endif()
@@ -195,12 +209,16 @@ if(ARMSX2_CORE_ONLY)
 	list(REMOVE_ITEM ARMSX2_CORE_LIBRARIES SDL3_Headers SDL3-static SDL3_test plutovg plutosvg libzstd libzstd_static)
 	export(TARGETS ${ARMSX2_CORE_LIBRARIES} NAMESPACE armsx2core:: FILE "${CMAKE_BINARY_DIR}/ARMSX2CoreTargets.cmake")
 	set(ARMSX2_CORE_FOREIGN_EXPORTS
-		"${CMAKE_BINARY_DIR}/3rdparty/sdl3/SDL3headersTargets.cmake"
-		"${CMAKE_BINARY_DIR}/3rdparty/sdl3/SDL3staticTargets.cmake"
 		"${CMAKE_BINARY_DIR}/3rdparty/plutovg/plutovgTargets.cmake"
 		"${CMAKE_BINARY_DIR}/3rdparty/plutosvg/plutosvgTargets.cmake"
 		"${CMAKE_BINARY_DIR}/3rdparty/zstd/build/cmake/zstdTargets_static.cmake"
 	)
+	if(TARGET SDL3-static)
+		list(APPEND ARMSX2_CORE_FOREIGN_EXPORTS
+			"${CMAKE_BINARY_DIR}/3rdparty/sdl3/SDL3headersTargets.cmake"
+			"${CMAKE_BINARY_DIR}/3rdparty/sdl3/SDL3staticTargets.cmake"
+		)
+	endif()
 
 	if(ARMSX2_HAVE_LIBRASHADER)
 		get_target_property(ARMSX2_LIBRASHADER_LIB librashader IMPORTED_LOCATION)
@@ -213,6 +231,13 @@ if(ARMSX2_CORE_ONLY)
 		"set(ARMSX2_ANDROID_VENDORED \"${ARMSX2_ANDROID_VENDORED}\")\n"
 		"set(ARMSX2_CORE_FOREIGN_EXPORTS \"${ARMSX2_CORE_FOREIGN_EXPORTS}\")\n"
 	)
+
+	if(ARMSX2_FRAMEWORK)
+		if(NOT ARMSX2_REAL_DEVICE OR ARMSX2_MAC_CATALYST)
+			message(FATAL_ERROR "ARMSX2_FRAMEWORK needs the device SDK (scripts/build-ios-core.sh framework)")
+		endif()
+		add_subdirectory(Framework)
+	endif()
 	return()
 endif()
 

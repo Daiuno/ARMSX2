@@ -128,7 +128,10 @@ if("${_PCSX2_TARGET_PROCESSOR}" STREQUAL "x86_64" OR "${_PCSX2_TARGET_PROCESSOR}
 elseif("${_PCSX2_TARGET_PROCESSOR}" STREQUAL "arm64" OR "${_PCSX2_TARGET_PROCESSOR}" STREQUAL "aarch64" OR
        "${CMAKE_OSX_ARCHITECTURES}" STREQUAL "arm64")
 	set(ARCH_ARM64 TRUE)
-	if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+	if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+		# Apple TV HD uses the A8.
+		add_compile_options("-mcpu=apple-a8")
+	elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 		message(STATUS "Building for iOS (ARM64, A10 baseline).")
 		# They do not share it. The oldest device that can install at our deployment
 		# target is an A10 iPad (6th and 7th generation), not an A12 phone. An A12

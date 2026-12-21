@@ -7,6 +7,10 @@
 #include "Vif_Dynarec.h"
 #include "MTVU.h"
 
+#if defined(ARCH_ARM64)
+#include <arm_neon.h>
+#endif
+
 enum UnpackOffset {
 	OFFSET_X = 0,
 	OFFSET_Y = 1,
@@ -549,6 +553,70 @@ static void vifFillValues(u32* out, const u8* src, u32 upk, bool usn, u32 pos)
 }
 
 // size - size of the packet fragment incoming from DMAC.
+#if defined(ARCH_ARM64)
+// VIF1, unmasked V2/V4 packets without fill. Keep the packet's row and stride
+// in registers instead of calling the scalar unpack table for every vector.
+template <int bytes, bool pair, bool usn>
+static void unpackVectors(vifStruct& vif, VIFregisters& regs, const u8* data, int skipSize)
+{
+	const uint32x4_t row = regs.mode ? vld1q_u32(vif.MaskRow._u32) : vdupq_n_u32(0);
+	const u32 wl = regs.cycle.wl;
+	u32 addr = vif.tag.addr;
+	u32 cl = 0;
+	for (u32 n = regs.num; n; --n)
+	{
+		uint32x4_t vec;
+		if constexpr (bytes == 4)
+		{
+			if constexpr (pair)
+			{
+				const uint32x2_t xy = vreinterpret_u32_u8(vld1_u8(data));
+				vec = vcombine_u32(xy, xy);
+			}
+			else
+				vec = vreinterpretq_u32_u8(vld1q_u8(data));
+		}
+		else
+		{
+			uint16x4_t packed;
+			if constexpr (bytes == 1)
+			{
+				u32 word;
+				std::memcpy(&word, data, sizeof(word));
+				const uint8x8_t xyzw = vreinterpret_u8_u32(vdup_n_u32(word));
+				if constexpr (usn)
+					packed = vget_low_u16(vmovl_u8(xyzw));
+				else
+					packed = vreinterpret_u16_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(xyzw))));
+			}
+			else if constexpr (pair)
+			{
+				u32 word;
+				std::memcpy(&word, data, sizeof(word));
+				packed = vreinterpret_u16_u32(vdup_n_u32(word));
+			}
+			else
+				packed = vreinterpret_u16_u8(vld1_u8(data));
+			if constexpr (usn)
+				vec = vmovl_u16(packed);
+			else
+				vec = vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(packed)));
+		}
+		vst1q_u8(getVUptr(1, addr), vreinterpretq_u8_u32(vaddq_u32(vec, row)));
+		data += bytes * (pair ? 2 : 4);
+		addr += 16;
+		if (++cl >= wl)
+		{
+			addr += skipSize;
+			cl = 0;
+		}
+	}
+	vif.tag.addr = addr;
+	vif.cl = cl;
+	regs.num = 0;
+}
+#endif
+
 template <int idx, bool doMode, bool isFill>
 __ri void _nVifUnpackLoop(const u8* data)
 {
@@ -569,6 +637,36 @@ __ri void _nVifUnpackLoop(const u8* data)
 	// Byte position of the data in its 64-bit unit of the stream.
 	const u8* const start = data;
 	const u32 startPos = (vif.start_aligned & 1) * 4;
+
+#if defined(ARCH_ARM64)
+	if constexpr (idx == 1 && !isFill)
+	{
+		if (!doMask && mode <= 1 && !CanUseVifDynarec())
+		{
+			switch (upk)
+			{
+				case 4:
+					// V2-32 crossing a 64-bit boundary has W = 0, not Y.
+					if (startPos != 0)
+						break;
+					return unpackVectors<4, true, true>(vif, vifRegs, data, skipSize);
+				case 5:
+					if (usn)
+						return unpackVectors<2, true, true>(vif, vifRegs, data, skipSize);
+					return unpackVectors<2, true, false>(vif, vifRegs, data, skipSize);
+				case 12: return unpackVectors<4, false, true>(vif, vifRegs, data, skipSize);
+				case 13:
+					if (usn)
+						return unpackVectors<2, false, true>(vif, vifRegs, data, skipSize);
+					return unpackVectors<2, false, false>(vif, vifRegs, data, skipSize);
+				case 14:
+					if (usn)
+						return unpackVectors<1, false, true>(vif, vifRegs, data, skipSize);
+					return unpackVectors<1, false, false>(vif, vifRegs, data, skipSize);
+			}
+		}
+	}
+#endif
 
 	pxAssume(vif.cl == 0);
 

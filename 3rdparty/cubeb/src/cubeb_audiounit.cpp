@@ -23,7 +23,9 @@
 #include "cubeb_mixer.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudioTypes.h>
-#if !TARGET_OS_IPHONE
+#if TARGET_OS_IPHONE
+#include "cubeb_audiounit_ios_hal.h"
+#else
 #include "cubeb_osx_run_loop.h"
 #endif
 #include "cubeb_resampler.h"
@@ -123,6 +125,18 @@ audiounit_get_device_presentation_latency(AudioObjectID devid,
 #if !TARGET_OS_IPHONE
 static AudioObjectID
 audiounit_get_default_device_id(cubeb_device_type type);
+static int
+audiounit_uninstall_device_changed_callback(cubeb_stream * stm);
+static int
+audiounit_uninstall_system_changed_callback(cubeb_stream * stm);
+static void
+audiounit_reinit_stream_async(cubeb_stream * stm, device_flags_value flags);
+#else
+// RemoteIO has no HAL device graph. These keep the shared stream setup compiling.
+static int
+audiounit_install_device_changed_callback(cubeb_stream * stm);
+static int
+audiounit_install_system_changed_callback(cubeb_stream * stm);
 static int
 audiounit_uninstall_device_changed_callback(cubeb_stream * stm);
 static int
@@ -394,11 +408,8 @@ is_common_sample_rate(Float64 sample_rate)
 }
 
 #if TARGET_OS_IPHONE
-typedef UInt32 AudioDeviceID;
-typedef UInt32 AudioObjectID;
-
+// AudioDeviceID and the HAL entry points come from cubeb_audiounit_ios_hal.h.
 #define AudioGetCurrentHostTime mach_absolute_time
-
 #endif
 
 uint64_t
@@ -1241,6 +1252,48 @@ audiounit_get_acceptable_latency_range(AudioValueRange * latency_range)
   return CUBEB_OK;
 }
 #endif /* !TARGET_OS_IPHONE */
+
+#if TARGET_OS_IPHONE
+static int
+audiounit_set_device_info(cubeb_stream * stm, AudioDeviceID id, io_side side)
+{
+  device_info * info = side == io_side::INPUT ? &stm->input_device : &stm->output_device;
+  memset(info, 0, sizeof(*info));
+  info->id = id;
+  info->flags = (side == io_side::INPUT ? DEV_INPUT : DEV_OUTPUT) | DEV_SYSTEM_DEFAULT |
+                DEV_SELECTED_DEFAULT;
+  return CUBEB_OK;
+}
+
+static int
+audiounit_install_device_changed_callback(cubeb_stream *)
+{
+  return CUBEB_OK;
+}
+
+static int
+audiounit_install_system_changed_callback(cubeb_stream *)
+{
+  return CUBEB_OK;
+}
+
+static int
+audiounit_uninstall_device_changed_callback(cubeb_stream *)
+{
+  return CUBEB_OK;
+}
+
+static int
+audiounit_uninstall_system_changed_callback(cubeb_stream *)
+{
+  return CUBEB_OK;
+}
+
+static void
+audiounit_reinit_stream_async(cubeb_stream *, device_flags_value)
+{
+}
+#endif
 
 static AudioObjectID
 audiounit_get_default_device_id(cubeb_device_type type)
@@ -2302,6 +2355,14 @@ static int
 audiounit_set_buffer_size(cubeb_stream * stm, uint32_t new_size_frames,
                           io_side side)
 {
+#if TARGET_OS_IPHONE
+  // RemoteIO has no HAL buffer-size property. Asking for it fails the stream,
+  // and the caller sets MaximumFramesPerSlice, which is the iOS control.
+  (void)stm;
+  (void)new_size_frames;
+  (void)side;
+  return CUBEB_OK;
+#else
   AudioUnit au = stm->output_unit;
   AudioUnitScope au_scope = kAudioUnitScope_Input;
   AudioUnitElement au_element = AU_OUT_BUS;
@@ -2389,6 +2450,7 @@ audiounit_set_buffer_size(cubeb_stream * stm, uint32_t new_size_frames,
   LOG("(%p) %s buffer size changed to %u frames.", stm, to_string(side),
       new_size_frames);
   return CUBEB_OK;
+#endif
 }
 
 static int

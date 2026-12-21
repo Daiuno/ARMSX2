@@ -1,7 +1,9 @@
 // HostImpls.mm — PCSX2 Host interface implementations for iOS.
 
+#ifndef ARMSX2_FRAMEWORK
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_metal.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -31,6 +33,13 @@
 #include "pcsx2/SIO/Pad/PadDualshock2.h"
 #include "pcsx2/VMManager.h"
 #include "pcsx2/Achievements.h"
+#ifdef ARMSX2_FRAMEWORK
+namespace ARMSX2
+{
+    void OnHardcoreDisabled();
+    void OnLoginFailed();
+}
+#endif
 
 #include "pcsx2/CDVD/CDVDdiscReader.h"
 #include "pcsx2/DEV9/pcap_io.h"
@@ -44,6 +53,7 @@
 #pragma mark - namespace Host
 namespace Host
 {
+#ifndef ARMSX2_FRAMEWORK
     SDL_Window* g_sdl_window = nullptr;
 
     void RequestShutdown() {
@@ -51,6 +61,9 @@ namespace Host
         event.type = SDL_EVENT_QUIT;
         SDL_PushEvent(&event);
     }
+#else
+    void RequestShutdown() {}
+#endif
 
     void RunOnMainThread(std::function<void()> func, bool wait) {
         if (wait) {
@@ -60,7 +73,10 @@ namespace Host
         }
     }
 
-    // Only needed stubs for linking
+#if TARGET_OS_TV
+    bool CopyTextToClipboard(const std::string_view) { return false; }
+    std::string GetTextFromClipboard() { return {}; }
+#else
     bool CopyTextToClipboard(const std::string_view text)
     {
         NSString* nsText = [[NSString alloc] initWithBytes:text.data()
@@ -97,6 +113,8 @@ namespace Host
         return utf8 ? std::string(utf8) : std::string();
     }
 
+#endif
+
     void OnOSDMessage(const std::string&, float, u32) {}
     void ReportError(const char*, const char*) {}
     bool ConfirmAction(const char*, const char*, const char*) { return true; }
@@ -113,6 +131,14 @@ namespace Host
     const char* GetTranslatedStringImpl(const char* key) { return key; }
     u32 GetDisplayRefreshRate() { return 60; }
     std::optional<WindowInfo> AcquireRenderWindow(bool) {
+#ifdef ARMSX2_FRAMEWORK
+        WindowInfo framework_wi = {};
+        if (!ARMSX2FrameworkGetWindowInfo(&framework_wi)) {
+            Console.Error("Host::AcquireRenderWindow: no PCSX2MetalView attached");
+            return std::nullopt;
+        }
+        return framework_wi;
+#else
         if (!g_sdl_window) {
             Console.Error("Host::AcquireRenderWindow: g_sdl_window is NULL");
             return std::nullopt;
@@ -165,12 +191,19 @@ namespace Host
             (int)wi.type, wi.window_handle, wi.surface_width, wi.surface_height, wi.surface_scale);
 
         return wi;
+#endif
     }
     void ReleaseRenderWindow() {}
     bool InNoGUIMode() { return false; }
+#ifdef ARMSX2_FRAMEWORK
+    void OnVMPaused() { ARMSX2FrameworkOnVMPaused(); }
+    void OnVMResumed() { ARMSX2FrameworkOnVMResumed(); }
+    void OnVMStarted() { ARMSX2FrameworkOnVMStarted(); }
+#else
     void OnVMPaused() {}
     void OnVMResumed() {}
     void OnVMStarted() {}
+#endif
     void OnVMStarting() {}
     void EndTextInput() {}
     bool IsFullscreen() { return true; }
@@ -245,6 +278,9 @@ namespace Host
     void ReportInfoAsync(std::string_view, std::string_view) {}
     void ReportErrorAsync(std::string_view title, std::string_view msg) {
         Console.Error("Host::ReportErrorAsync: %s - %s", std::string(title).c_str(), std::string(msg).c_str());
+#ifdef ARMSX2_FRAMEWORK
+        ARMSX2FrameworkReportError(title, msg);
+#endif
     }
     void OnSaveStateSaved(std::string_view) { ARMSX2_PostRuntimeMenuStateChanged(); }
     void OnSaveStateLoaded(std::string_view, bool) { ARMSX2_PostRuntimeMenuStateChanged(); }
@@ -287,6 +323,12 @@ namespace Host
             VMManager::SetState(VMState::Stopping);
             return;
         }
+
+#ifdef ARMSX2_FRAMEWORK
+        // The host app owns the controllers and forwards them through PCSX2Core.
+        ARMSX2FrameworkApplyPadInput();
+        return;
+#else
 
         PadBase* pad = Pad::GetPad(0, 0);
         if (!pad) return;
@@ -348,6 +390,7 @@ namespace Host
                 ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, gamepad_index == 0);
             }
         }
+#endif
     }
     std::string TranslatePluralToString(const char*, const char* msg, const char*, int count)
     {
@@ -378,12 +421,23 @@ namespace Host
     std::unique_ptr<ProgressCallback> CreateHostProgressCallback() { return nullptr; }
     void OnAchievementsLoginSuccess(char const*, u32, u32, u32) { ARMSX2_PostRetroAchievementsStateChanged(); }
     void OnPerformanceMetricsUpdated() {}
-    void OnAchievementsLoginRequested(Achievements::LoginRequestReason) { ARMSX2_PostRetroAchievementsStateChanged(); }
+    void OnAchievementsLoginRequested(Achievements::LoginRequestReason) {
+#ifdef ARMSX2_FRAMEWORK
+        ARMSX2::OnLoginFailed();
+#else
+        ARMSX2_PostRetroAchievementsStateChanged();
+#endif
+    }
     bool ShouldPreferHostFileSelector() { return false; }
     void OnCoverDownloaderOpenRequested() {}
     void OnCreateMemoryCardOpenRequested() {}
-    void OnAchievementsHardcoreModeChanged(bool) {
+    void OnAchievementsHardcoreModeChanged(bool enabled) {
+#ifdef ARMSX2_FRAMEWORK
+        if (!enabled)
+            ARMSX2::OnHardcoreDisabled();
+#else
         ARMSX2_PostRetroAchievementsStateChanged();
+#endif
         // Re-evaluate .pnach enable lists now: ReloadEnabledLists gates cheats and patches on
         // Hardcore, so previously-enabled entries stop applying (or resume) the moment Hardcore
         // toggles, without waiting for the next patch reload.
@@ -415,6 +469,10 @@ namespace Host::Internal
 
 #pragma mark - SDL fullscreen hooks
 // Called from ARMSX2Bridge to toggle SDL fullscreen (controls status bar visibility)
+#ifdef ARMSX2_FRAMEWORK
+extern "C" void ARMSX2_SetSDLFullscreen(bool) {}
+extern "C" bool ARMSX2_IsSDLFullscreen() { return false; }
+#else
 extern "C" void ARMSX2_SetSDLFullscreen(bool enabled) {
     if (Host::g_sdl_window)
         SDL_SetWindowFullscreen(Host::g_sdl_window, enabled);
@@ -425,6 +483,7 @@ extern "C" bool ARMSX2_IsSDLFullscreen() {
         return false;
     return (SDL_GetWindowFlags(Host::g_sdl_window) & SDL_WINDOW_FULLSCREEN) != 0;
 }
+#endif
 
 // IOCtlSrc Stubs
 #pragma mark - IOCtlSrc stubs
@@ -669,6 +728,11 @@ namespace CocoaTools {
     std::optional<std::string> GetBundlePath() { return std::string([[NSBundle mainBundle].bundlePath UTF8String]); }
 
     bool CreateMetalLayer(WindowInfo* wi) {
+#ifdef ARMSX2_FRAMEWORK
+        // The host view already owns its CAMetalLayer. Vulkan is not built here.
+        (void)wi;
+        return false;
+#else
         if (!Host::g_sdl_window) return false;
 
         // Already have one
@@ -683,13 +747,19 @@ namespace CocoaTools {
 
         wi->surface_handle = view; // Store view handle to destroy later
         return true;
+#endif
     }
 
     void DestroyMetalLayer(WindowInfo* wi) {
+#ifndef ARMSX2_FRAMEWORK
         if (wi->surface_handle) {
             SDL_Metal_DestroyView((SDL_MetalView)wi->surface_handle);
             wi->surface_handle = nullptr;
         }
+#else
+        if (wi)
+            wi->surface_handle = nullptr;
+#endif
     }
 }
 

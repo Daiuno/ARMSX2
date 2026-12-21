@@ -71,13 +71,15 @@ add_subdirectory("${ARMSX2_ROOT}/3rdparty/plutovg" "${CMAKE_BINARY_DIR}/3rdparty
 # plutosvg -- builds plutosvg::plutosvg alias natively, links plutovg (root)
 add_subdirectory("${ARMSX2_ROOT}/3rdparty/plutosvg" "${CMAKE_BINARY_DIR}/3rdparty/plutosvg" EXCLUDE_FROM_ALL)
 
-# SDL3 -- builds SDL3-static, we alias to SDL3::SDL3 (Android-vendored copy)
+# SDL3 -- the framework uses cubeb and the host's controllers, so it does not build SDL.
+if(PCSX2_ENABLE_SDL)
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
 add_subdirectory("${ARMSX2_ANDROID_VENDORED}/sdl3" "${CMAKE_BINARY_DIR}/3rdparty/sdl3" EXCLUDE_FROM_ALL)
 if(NOT TARGET SDL3::SDL3)
 	add_library(SDL3::SDL3 ALIAS SDL3-static)
+endif()
 endif()
 
 # libjpeg-turbo -- builds jpeg-static, we alias to JPEG::JPEG (Android-vendored)

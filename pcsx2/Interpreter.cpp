@@ -10,6 +10,7 @@
 #include "EECycleRate.h"
 #include "ee_divtrace.h"
 #include "no-jit-improvements.h"
+#include "R5900FastInterp.h"
 
 #include "DebugTools/Breakpoints.h"
 
@@ -23,7 +24,7 @@ using namespace R5900;		// for OPCODE and OpcodeImpl
 extern int vu0branch, vu1branch;
 
 static int branch2 = 0;
-static u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count
+u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count; shared with R5900FastInterp
 
 // The issue model's state for the path being executed. Every instruction is
 // charged what it adds to the path (R5900::Issue::Step) as it runs; where the
@@ -56,6 +57,16 @@ void intIssueLikelyNotTaken()
 void intIssuePathBreak()
 {
 	intIssueEndPath(R5900::Issue::Exit::None);
+}
+
+bool intIssueBeginFastPath()
+{
+	// A branch whose delay slot has not run yet keeps the path open until execI() runs the slot.
+	if (s_issue.branch_pending)
+		return false;
+	if (s_issue.steps != 0)
+		intIssueEndPath(R5900::Issue::ExitFor(s_issue, cpuRegs.pc));
+	return true;
 }
 static std::string disOut;
 // Set by intSafeExitExecution (Cpu->ExitExecution), which hosts call from any
@@ -692,6 +703,7 @@ static void intReset()
 	cpuRegs.branch = 0;
 	branch2 = 0;
 	NoJITImprovements::ResetEEBlockCache();
+	R5900FastInterp::Reset();
 }
 
 // The event test instance for the IOP thread mode in effect. The interpreter's and the ARM64
@@ -755,10 +767,14 @@ static void intExecute()
 			u32 elf_entry_point = VMManager::Internal::GetCurrentELFEntryPoint();
 			u32 eeload_main = g_eeloadMain;
 			u32 eeload_exec = g_eeloadExec;
+			const bool fast_boot_blocks = R5900FastInterp::IsUsable();
 
 			while (true)
 			{
 				execI();
+
+				if (fast_boot_blocks)
+					R5900FastInterp::RunBoot(eeload_main, eeload_exec, elf_entry_point);
 
 				if (cpuRegs.pc == EELOAD_START)
 				{
@@ -802,6 +818,15 @@ static void intExecute()
 				}
 			}
 		}
+		else if (R5900FastInterp::IsUsable())
+		{
+			// Fast interpreter: cached blocks, one plain step wherever it bails out.
+			while (true)
+			{
+				R5900FastInterp::Run();
+				execI();
+			}
+		}
 		else
 		{
 			while (true)
@@ -833,6 +858,7 @@ static void intClear(u32 Addr, u32 Size)
 
 static void intShutdown() {
 	NoJITImprovements::ResetEEBlockCache();
+	R5900FastInterp::Shutdown();
 }
 
 R5900cpu intCpu =

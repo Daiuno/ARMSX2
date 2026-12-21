@@ -847,6 +847,11 @@ struct Pcsx2Config
 		// keeps the compiled code on disk for the next session.
 		bool
 			EnableVUAot : 1;
+
+		// Block-caching EE interpreter (R5900FastInterp) and the VU1 interpreter's block
+		// cache. Only used while the EE / VU1 recompilers are off; default off.
+		bool
+			EnableFastInterp : 1;
 		BITFIELD_END
 
 		// Whether the on-disk VU program cache runs: EnableVUProgramCache, or EnableVUAot
@@ -1913,12 +1918,12 @@ namespace EmuFolders
 
 // ------------ CPU / Recompiler Options ---------------
 
-// (ARM64 Phase 7.8) microVU0/1 are now ported, so REC_VU1/THREAD_VU1 track the config
-// on both architectures — the old ARM64 hardcoded-false stub would make GetGSPacketSize
-// take its `!REC_VU1` path and return the XGKICK packet size with the bit31 EOP flag set,
-// which mVU_XGKICK_ then mis-reads as a multi-GB transfer (memcpy crash on the first kick).
+// REC_VU1 stays the recompiler. THREAD_VU1 also follows the fast interpreter: that path
+// runs VUThreaded on the VU thread, and its XGKICK masks off the EOP bit GetGSPacketSize
+// sets when the recompiler is off. The recompiler-only gate left vuThread true in the log
+// while every VU1 program still ran on the EE thread.
 #define REC_VU1 (EmuConfig.Cpu.Recompiler.EnableVU1)
-#define THREAD_VU1 (REC_VU1 && EmuConfig.Speedhacks.vuThread)
+#define THREAD_VU1 ((REC_VU1 || EmuConfig.Cpu.Recompiler.EnableFastInterp) && EmuConfig.Speedhacks.vuThread)
 #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
 #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)
 #define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)

@@ -240,7 +240,11 @@ static NSString* ARMSX2UnpackTextureTarZstd(NSURL* archiveURL, NSURL* staging, u
     NSFileManager* manager = [NSFileManager defaultManager];
     NSURL* root = [NSURL fileURLWithPath:[[self documentsDirectory] stringByAppendingPathComponent:@"textures"] isDirectory:YES];
     NSNumber* capacity = nil;
+#if TARGET_OS_TV
+    [root getResourceValue:&capacity forKey:NSURLVolumeAvailableCapacityKey error:nil];
+#else
     [root getResourceValue:&capacity forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+#endif
     const unsigned long long available = capacity ? capacity.unsignedLongLongValue : ULLONG_MAX;
 
     NSURL* staging = [root URLByAppendingPathComponent:[@".import-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];

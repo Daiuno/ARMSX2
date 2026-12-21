@@ -48,6 +48,7 @@
 #include "fmt/format.h"
 
 #include <csetjmp>
+#include <cstdio>
 #include <png.h>
 
 using namespace R5900;
@@ -435,6 +436,8 @@ static bool SysState_ComponentFreezeOut(SaveStateBase& writer, SysState_Componen
 	writer.PrepBlock(size);
 
 	Console.WriteLn("  Saving %s", comp.name);
+	std::fprintf(stderr, "@@SAVE@@ freeze %s bytes=%d\n", comp.name, size);
+	std::fflush(stderr);
 
 	fP.data = writer.GetBlockPtr();
 	if (comp.freeze(FreezeAction::Save, &fP) != 0)
@@ -927,6 +930,8 @@ std::unique_ptr<SaveStateScreenshotData> SaveState_SaveScreenshot()
 
 	u32 width, height;
 	std::vector<u32> pixels;
+	std::fprintf(stderr, "@@SAVE@@ screenshot begin\n");
+	std::fflush(stderr);
 	if (!MTGS::SaveMemorySnapshot(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT, true, false, &width, &height, &pixels))
 	{
 		// saving failed for some reason, device lost?

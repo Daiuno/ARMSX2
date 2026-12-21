@@ -1721,8 +1721,15 @@ void GSDeviceMTL::DestroySurface()
 {
 	if (!m_layer)
 		return;
+#if PCSX2_MTL_USES_UIVIEW
+	// The host owns the view, so dropping our references is thread-safe. Hopping to the main thread
+	// here would deadlock a host that blocks the main thread while the VM shuts down.
+	m_view = nullptr;
+	m_layer = nullptr;
+#else
 	OnMainThread([this]{ DetachSurfaceOnMainThread(); });
 	m_layer = nullptr;
+#endif
 }
 
 bool GSDeviceMTL::UpdateWindow()

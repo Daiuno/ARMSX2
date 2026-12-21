@@ -2,14 +2,16 @@
 set -euo pipefail
 
 # Configures and builds the PCSX2 core for one platform with Ninja into build/core-<platform>.
-# Usage: build-ios-core.sh <sim|device|catalyst> [--configure]
+# `framework` builds the device core plus ARMSX2.framework (the PCSX2Core API for host apps)
+# and copies it to build/ARMSX2.framework.
+# Usage: build-ios-core.sh <sim|device|catalyst|framework|framework-tvos> [--configure]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLATFORM="${1:-}"
 MODE="${2:-}"
 
 usage() {
-	echo "usage: build-ios-core.sh <sim|device|catalyst> [--configure]" >&2
+	echo "usage: build-ios-core.sh <sim|device|catalyst|framework|framework-tvos> [--configure]" >&2
 	exit 2
 }
 
@@ -17,6 +19,7 @@ if [ $# -gt 2 ] || { [ -n "$MODE" ] && [ "$MODE" != --configure ]; }; then
 	usage
 fi
 
+SYSTEM=iOS
 case "$PLATFORM" in
 	sim)
 		SDK=iphonesimulator
@@ -25,6 +28,18 @@ case "$PLATFORM" in
 	device)
 		SDK=iphoneos
 		FLAGS=(-DARMSX2_REAL_DEVICE=ON -DARMSX2_MAC_CATALYST=OFF)
+		;;
+	framework)
+		SDK=iphoneos
+		# The ARMSX2 app stays on its own minimum. Host apps need the framework from iOS 15.
+		FLAGS=(-DARMSX2_REAL_DEVICE=ON -DARMSX2_MAC_CATALYST=OFF -DARMSX2_FRAMEWORK=ON
+			-DARMSX2_IOS_DEPLOYMENT_TARGET=15.0)
+		;;
+	framework-tvos)
+		SDK=appletvos
+		SYSTEM=tvOS
+		FLAGS=(-DIOS=ON -DARMSX2_REAL_DEVICE=ON -DARMSX2_MAC_CATALYST=OFF -DARMSX2_FRAMEWORK=ON
+			-DARMSX2_IOS_DEPLOYMENT_TARGET=15.0)
 		;;
 	catalyst)
 		SDK=macosx
@@ -36,6 +51,15 @@ case "$PLATFORM" in
 esac
 
 # Xcode runs build scripts with a minimal PATH, so the app passes absolute tool paths in.
+# cargo/rustc from the keg-only Homebrew rustup, so librashader can be built.
+if [ -d /opt/homebrew/opt/rustup/bin ]; then
+	PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+fi
+if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]; then
+	PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
+export PATH
+
 CMAKE="${ARMSX2_CMAKE:-cmake}"
 NINJA="${ARMSX2_NINJA:-ninja}"
 if ! command -v "$CMAKE" >/dev/null 2>&1; then
@@ -66,7 +90,7 @@ fi
 
 ARGS=(
 	-DCMAKE_MAKE_PROGRAM="$NINJA"
-	-DCMAKE_SYSTEM_NAME=iOS
+	-DCMAKE_SYSTEM_NAME="$SYSTEM"
 	-DCMAKE_OSX_ARCHITECTURES=arm64
 	-DCMAKE_BUILD_TYPE=Release
 	-DARMSX2_IOS_DSYM=ON
@@ -74,6 +98,12 @@ ARGS=(
 	-DLTO_PCSX2_CORE=OFF
 	"${FLAGS[@]}"
 )
+# build_armsx2.sh writes one extra cmake argument per line.
+if [ -n "${ARMSX2_CMAKE_EXTRA_FILE:-}" ] && [ -f "$ARMSX2_CMAKE_EXTRA_FILE" ]; then
+	while IFS= read -r extra || [ -n "$extra" ]; do
+		[ -n "$extra" ] && ARGS+=("$extra")
+	done < "$ARMSX2_CMAKE_EXTRA_FILE"
+fi
 # Ninja's own re-run of CMake keeps the cached values, so a changed flag here needs a configure.
 ARGS_STAMP="$(printf '%s\n' "${ARGS[@]}")"
 FRESH=
@@ -88,7 +118,21 @@ if [ "$MODE" = --configure ] || [ ! -f "$CORE/build.ninja" ] \
 	printf '%s\n' "$ARGS_STAMP" > "$CORE/configure.stamp"
 fi
 
-if [ "$MODE" != --configure ]; then
+if [ "$MODE" != --configure ] && { [ "$PLATFORM" = framework ] || [ "$PLATFORM" = framework-tvos ]; }; then
+	"$CMAKE" --build "$CORE" --target ARMSX2
+	OUT="$ROOT_DIR/build/ARMSX2.framework"
+	if [ "$PLATFORM" = framework-tvos ]; then
+		mkdir -p "$ROOT_DIR/build/tvos"
+		OUT="$ROOT_DIR/build/tvos/ARMSX2.framework"
+	fi
+	rm -rf "$OUT" "$OUT.dSYM"
+	cp -R "$CORE/Framework/ARMSX2.framework" "$OUT"
+	# Symbols go to the dSYM; the shipped binary keeps only the exported classes.
+	xcrun dsymutil "$OUT/ARMSX2" -o "$OUT.dSYM"
+	xcrun strip -x -S "$OUT/ARMSX2"
+	codesign --force --sign - --timestamp=none "$OUT"
+	echo "ARMSX2.framework -> $OUT"
+elif [ "$MODE" != --configure ]; then
 	"$CMAKE" --build "$CORE" --target armsx2_core_libs
 	# A configure inside Xcode can lose Rust and turn librashader off under an app that still links it.
 	if [ -n "${ARMSX2_APP_LIBRASHADER:-}" ] \

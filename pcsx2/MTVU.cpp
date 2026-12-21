@@ -17,6 +17,13 @@
 #include <optional>
 #include <thread>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <pthread/qos.h>
+#endif
+#endif
+
 VU_Thread vu1Thread;
 
 // Rounds up a size in bytes for size in u32's
@@ -151,6 +158,10 @@ void VU_Thread::Reset()
 
 void VU_Thread::ExecuteRingBuffer()
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+	// Same class as the EE thread, so the two performance cores go to EE and VU1.
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 	Threading::SetNameOfCurrentThread("MTVU");
 	ThreadObserver::ScopedThread observed(ThreadObserver::Role::VU1);
 
@@ -519,6 +530,11 @@ bool VU_Thread::IsDone()
 
 void VU_Thread::WaitVU()
 {
+	// Interpreter boots never call Open(). The semaphore is left in RUNNING_0, and
+	// WaitForEmpty sleeps until a worker that does not exist posts it.
+	if (!IsOpen())
+		return;
+
 	MTVU_LOG("MTVU - WaitVU!");
 	// WaitForEmpty takes an idle VU thread as an empty ring, so it must have been told about
 	// everything written.

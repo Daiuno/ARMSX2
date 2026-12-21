@@ -15,6 +15,8 @@
 #include "PerformanceMetrics.h"
 
 #include "GS.h"
+#include "IopThread/IopThreadMode.h"
+#include "VUThreaded.h"
 #include "GS/GSPerfMon.h"
 #include "MTGS.h"
 #include "MTVU.h"
@@ -470,9 +472,17 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit)
 		if (HasIOPThread())
 			std::snprintf(iop, sizeof(iop), " IOP %.0f%%", s_iop_thread_usage);
 
-		Console.WriteLn("PerfLog: %.1f fps | EE %.0f%% GS %.0f%%%s VU %.0f%%%s GPU %.0f%% | frame %llu",
-			static_cast<float>(s_log_accum_frames) / s_log_accum_time, s_cpu_thread_usage,
+		const float log_fps = static_cast<float>(s_log_accum_frames) / s_log_accum_time;
+		const float target = VMManager::GetFrameRate();
+		const float speed = target > 0.0f ? (log_fps / target) * 100.0f : 0.0f;
+		// fi/vut/iop_mode say whether the fast interpreter, the VU1 block engine and the IOP
+		// thread are actually in effect. VU% stays 0 while MTVU is off, because that time is inside EE%.
+		Console.WriteLn("PerfLog: %.1f fps spd %.0f%% | EE %.0f%% GS %.0f%%%s VU %.0f%%%s GPU %.0f%% | fi=%d vut=%d iop_mode=%d | frame %llu",
+			log_fps, speed, s_cpu_thread_usage,
 			s_gs_thread_usage, gs_back, s_vu_thread_usage, iop, s_gpu_usage,
+			EmuConfig.Cpu.Recompiler.EnableFastInterp ? 1 : 0,
+			VUThreaded::IsActive() ? 1 : 0,
+			static_cast<int>(IopThread::GetMode()),
 			static_cast<unsigned long long>(s_frame_number));
 		s_log_accum_time = 0.0f;
 		s_log_accum_frames = 0;

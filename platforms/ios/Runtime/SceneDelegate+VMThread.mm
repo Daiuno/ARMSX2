@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #import <UIKit/UIKit.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +19,7 @@
 #include "common/Path.h"
 #include "common/Darwin/DarwinMisc.h"
 
+#include "pcsx2/Achievements.h"
 #include "pcsx2/CDVD/CDVDcommon.h"
 #include "pcsx2/Config.h"          // EmuConfig, GSConfig
 #include "pcsx2/Counters.h"
@@ -267,6 +269,8 @@ static void ARMSX2StartJITKeepalive()
     std::fflush(stderr);
 
     std::thread vmThread([]() {
+        // A plain std::thread is demoted off the performance cores after a while.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         s_cpuThreadId = std::this_thread::get_id();
         ARMSX2ConfigureImGuiFonts("vm-thread");
         if (!DarwinMisc::iPSX2_FORCE_EE_INTERP)
@@ -332,6 +336,13 @@ static void ARMSX2StartJITKeepalive()
 
         bool auto_boot_first = (getenv("ARMSX2_AUTO_BOOT") && atoi(getenv("ARMSX2_AUTO_BOOT")) == 1)
                             || (getenv("ARMSX2_BOOT_ELF") != nullptr);
+#ifdef ARMSX2_FRAMEWORK
+        // The CPU thread persists, but the account and hardcore preference belong to one game.
+        const auto endAchievementsSession = [] {
+            Achievements::Shutdown(false);
+            EmuConfig.Achievements.Enabled = false;
+        };
+#endif
         while (true) {
             // Wait for boot signal (or auto-boot on first iteration)
             {
@@ -454,6 +465,9 @@ static void ARMSX2StartJITKeepalive()
                 std::fflush(stderr);
                 Console.Error("CRITICAL: BIOS verification failed inside VM thread.");
                 Host::ReportErrorAsync("BIOS Error", "Validation failed.");
+#ifdef ARMSX2_FRAMEWORK
+                endAchievementsSession();
+#endif
                 s_vmThreadActive.store(false);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [[NSNotificationCenter defaultCenter] postNotificationName:ARMSX2iOSVMDidShutdown object:nil];
@@ -483,7 +497,6 @@ static void ARMSX2StartJITKeepalive()
                 EmuConfig.Cpu.Recompiler.EnableVU0 = false;
                 EmuConfig.Cpu.Recompiler.EnableVU1 = false;
                 EmuConfig.Cpu.Recompiler.EnableFastmem = false;
-                EmuConfig.Speedhacks.vuThread = false;
             }
             // The INI read above can turn fastmem back on. If the 4 GB reservation failed at
             // boot, loads and stores would hit fastmem_base=0, so re-apply the sticky disable.
@@ -552,6 +565,9 @@ static void ARMSX2StartJITKeepalive()
                 Host::ReportErrorAsync("Startup Error", "VM Initialization Failed.");
             }
 
+#ifdef ARMSX2_FRAMEWORK
+            endAchievementsSession();
+#endif
             s_vmThreadActive.store(false);
             ARMSX2DiscardCPUThreadTasks();
             ARMSX2StartJITKeepalive(); // VM stopped — JIT idle, restart monitoring

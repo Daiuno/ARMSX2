@@ -6,15 +6,31 @@
 #import <MetalKit/MetalKit.h>
 
 // Xcode names the generated Swift bridge header after the Swift module.
+// ARMSX2.framework has no Swift module.
+#ifndef ARMSX2_FRAMEWORK
 #import "ARMSX2iOS-Swift.h"
+#endif
 
+#ifndef ARMSX2_FRAMEWORK
 #include <SDL3/SDL.h>
+#endif
 
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadDualshock2.h"
 #include "VMManager.h"
 
 #include "IOSRuntime.h"
+
+#ifdef ARMSX2_FRAMEWORK
+// The framework does not link SDL. The host feeds pads through PCSX2Core, so the
+// app's SDL gamepad, multitap detection and rumble queue are not built.
+extern "C" void ARMSX2_iOSTestGamepadRumble(void) {}
+extern "C" void ARMSX2_iOSUpdatePadVibration(u32, float, float) {}
+void ARMSX2SetHapticFeedbackEnabled(bool) {}
+void ARMSX2ConfigureControllerMacroInput(u32, u32) {}
+void ARMSX2ConsumeControllerMacroInput(u32) {}
+void ARMSX2ApplyIOSMultitapConfig(const char*) {}
+#endif
 
 @implementation ARMSX2Bridge (Input)
 
@@ -99,10 +115,12 @@
     if (VMManager::IsEmulationOnlyMode())
         return;
 
+#ifndef ARMSX2_FRAMEWORK
     // GameEventHaptics is @MainActor-isolated; dispatch to the main queue.
     dispatch_async(dispatch_get_main_queue(), ^{
         [SwiftUIHost triggerDeviceHapticWithLarge:large small:small];
     });
+#endif
 }
 
 + (void)testControllerRumble {
@@ -125,6 +143,9 @@
 
 // Poll SDL gamepad from main thread (for settings screen when VM is not running)
 + (void)pollGamepadForCapture {
+#ifdef ARMSX2_FRAMEWORK
+    return;
+#else
     if (!s_captureMode.load()) return;
     SDL_UpdateGamepads();
     // Keep gamepad open across polls to avoid open/close overhead
@@ -150,6 +171,7 @@
             break;
         }
     }
+#endif
 }
 
 + (int)capturedButton {

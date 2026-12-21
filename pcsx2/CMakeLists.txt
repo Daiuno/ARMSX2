@@ -17,6 +17,11 @@ if(ENABLE_RECOMPILER_TEST_HOOKS)
 	target_compile_definitions(PCSX2_FLAGS INTERFACE PCSX2_RECOMPILER_TESTS)
 endif()
 
+# The iOS framework links cubeb instead and lets the host own the controllers.
+if(NOT DEFINED PCSX2_ENABLE_SDL)
+	set(PCSX2_ENABLE_SDL ON)
+endif()
+
 # Check that people use the good file
 if(NOT TOP_CMAKE_WAS_SOURCED)
 	message(FATAL_ERROR "
@@ -141,6 +146,7 @@ set(pcsx2Sources
 	R3000AInterpreter.cpp
 	R3000AOpcodeTables.cpp
 	R5900.cpp
+	R5900FastInterp.cpp
 	R5900IssueModel.cpp
 	R5900OpcodeImpl.cpp
 	R5900OpcodeTables.cpp
@@ -177,6 +183,7 @@ set(pcsx2Sources
 	VU0microInterp.cpp
 	VU1micro.cpp
 	VU1microInterp.cpp
+	VUThreaded.cpp
 	VU1Trace.cpp
 	VUflags.cpp
 	vu_capture.cpp
@@ -262,6 +269,7 @@ set(pcsx2Headers
 	PrecompiledHeader.h
 	R3000A.h
 	R5900.h
+	R5900FastInterp.h
 	R5900IssueModel.h
 	R5900OpcodeTables.h
 	SaveState.h
@@ -1685,6 +1693,16 @@ if(ANDROID)
 	endif()
 endif()
 
+if(ARMSX2_FRAMEWORK)
+	set_property(SOURCE Achievements.cpp APPEND PROPERTY COMPILE_DEFINITIONS ARMSX2_FRAMEWORK=1)
+endif()
+
+if(ARMSX2_FRAMEWORK AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+	# Inline the cycle selector and event dispatch across the interpreter boundary.
+	set_property(SOURCE R5900FastInterp.cpp Interpreter.cpp EECycleRate.cpp
+		APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-flto=thin>")
+endif()
+
 if(ARMSX2_IOS)
 	list(APPEND pcsx2Sources
 		MacOSStubs.cpp
@@ -1936,6 +1954,15 @@ set_source_files_properties(GS/GSCacheFile.cpp PROPERTIES
 	OBJECT_DEPENDS "${ARMSX2_GS_CACHE_ID_DIR}/gs_cache_build_id.h;${ARMSX2_GS_CACHE_ID_DIR}/gs_key_layout_id.h"
 	INCLUDE_DIRECTORIES "${ARMSX2_GS_CACHE_ID_DIR}")
 
+if(NOT PCSX2_ENABLE_SDL)
+	list(REMOVE_ITEM pcsx2HostSources Host/SDLAudioStream.cpp)
+	list(REMOVE_ITEM pcsx2InputSources Input/SDLInputSource.cpp)
+	list(REMOVE_ITEM pcsx2InputHeaders Input/SDLInputSource.h)
+	list(REMOVE_ITEM pcsx2USBSources USB/usb-pad/usb-pad-sdl-ff.cpp)
+	list(REMOVE_ITEM pcsx2USBHeaders USB/usb-pad/usb-pad-sdl-ff.h)
+	target_compile_definitions(PCSX2_FLAGS INTERFACE PCSX2_NO_SDL=1)
+endif()
+
 # common Sources
 target_sources(PCSX2 PRIVATE
 	${pcsx2CDVDSources}
@@ -2008,7 +2035,6 @@ target_link_libraries(PCSX2_FLAGS INTERFACE
 	simpleini
 	freesurround
 	Freetype::Freetype
-	SDL3::SDL3
 	ZLIB::ZLIB
 	LZ4::LZ4
 	SoundTouch::SoundTouch
@@ -2022,6 +2048,9 @@ target_link_libraries(PCSX2_FLAGS INTERFACE
 	plutosvg::plutosvg
 	${LIBC_LIBRARIES}
 )
+if(PCSX2_ENABLE_SDL)
+	target_link_libraries(PCSX2_FLAGS INTERFACE SDL3::SDL3)
+endif()
 
 if(WIN32)
 	target_link_libraries(PCSX2_FLAGS INTERFACE

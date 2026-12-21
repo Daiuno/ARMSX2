@@ -317,8 +317,10 @@ std::unique_ptr<AudioStream> AudioStream::CreateStream(AudioBackend backend, u32
 		case AudioBackend::Cubeb:
 			return CreateCubebAudioStream(sample_rate, parameters, driver_name, device_name, stretch_enabled, error);
 
+#ifndef PCSX2_NO_SDL
 		case AudioBackend::SDL:
 			return CreateSDLAudioStream(sample_rate, parameters, stretch_enabled, error);
+#endif
 
 #ifdef ARMSX2_USE_OBOE
 		case AudioBackend::Oboe:

@@ -125,19 +125,22 @@ if(USE_SNDIO)
   target_compile_definitions(cubeb PRIVATE USE_SNDIO)
 endif()
 
-# ...and not on tvOS either, for the same reason it is skipped on iOS: the
-# device globals near the top of cubeb_audiounit.cpp are AudioObjectPropertyAddress
-# constants from CoreAudio's AudioHardware API, which neither embedded SDK has.
-# The system name is what decides it: the iOS app tree has its own copy of
-# cmake/BuildParameters.cmake and so no APPLE_EMBEDDED to read here.
-if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+# iOS and tvOS have RemoteIO but not the HAL (AudioHardware.h). cubeb_audiounit.cpp
+# still builds: cubeb_audiounit_ios_hal.h supplies fail-closed stubs for the device
+# graph, and the playback path uses RemoteIO. The run-loop file is macOS-only.
+if(APPLE)
 check_include_files(AudioUnit/AudioUnit.h USE_AUDIOUNIT)
 if(USE_AUDIOUNIT)
-  target_sources(cubeb PRIVATE
-    src/cubeb_audiounit.cpp
-    src/cubeb_osx_run_loop.cpp)
+  target_sources(cubeb PRIVATE src/cubeb_audiounit.cpp)
   target_compile_definitions(cubeb PRIVATE USE_AUDIOUNIT)
-  target_link_libraries(cubeb PRIVATE "-framework AudioUnit" "-framework CoreAudio" "-framework CoreServices")
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+    # PUBLIC so a shared library that only links the static cubeb still pulls RemoteIO in.
+    # AudioUnit is a subframework of AudioToolbox on iOS; there is no top-level AudioUnit.framework.
+    target_link_libraries(cubeb PUBLIC "-framework AudioToolbox" "-framework CoreAudio")
+  else()
+    target_sources(cubeb PRIVATE src/cubeb_osx_run_loop.cpp)
+    target_link_libraries(cubeb PRIVATE "-framework AudioUnit" "-framework CoreAudio" "-framework CoreServices")
+  endif()
 endif()
 endif()
 

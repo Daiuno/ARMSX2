@@ -41,6 +41,14 @@
 #include "rc_client.h"
 #include "rc_consoles.h"
 
+#ifdef ARMSX2_FRAMEWORK
+namespace ARMSX2
+{
+	void OnClientEvent(const rc_client_event_t* event);
+	void OnGameLoaded(const std::string& title, const std::string& badge_url, const rc_client_user_game_summary_t& summary);
+}
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstdarg>
@@ -256,6 +264,14 @@ namespace Achievements
 	static std::optional<AchievementProgressIndicator> s_active_progress_indicator;
 } // namespace Achievements
 
+
+#ifdef ARMSX2_FRAMEWORK
+/// The framework copies the active game under GetLock(), without sharing the client across binaries.
+rc_client_t* ARMSX2CurrentAchievementClient()
+{
+	return Achievements::s_game_id ? Achievements::s_client : nullptr;
+}
+#endif
 
 std::unique_lock<std::recursive_mutex> Achievements::GetLock()
 {
@@ -937,6 +953,11 @@ bool Achievements::Initialize()
 
 	EnsureCacheDirectoriesExist();
 
+#ifdef ARMSX2_FRAMEWORK
+	// Manic EMU supplies both values via the in-memory secrets layer for each boot.
+	const std::string username = Host::GetStringSettingValue("Achievements", "Username");
+	const std::string custom_host;
+#else
 	const std::string username = Host::GetBaseStringSettingValue("Achievements", "Username");
 	const std::string custom_host = Host::GetBaseStringSettingValue("Achievements", "Host", "");
 
@@ -957,6 +978,7 @@ bool Achievements::Initialize()
 		baseInterface->Save();
 	}
 
+#endif
 	const std::string api_token = Host::GetStringSettingValue("Achievements", "Token");
 
 	auto lock = GetLock();
@@ -984,7 +1006,11 @@ bool Achievements::Initialize()
 
 	if (!username.empty() && !api_token.empty())
 	{
+#ifdef ARMSX2_FRAMEWORK
+		Console.WriteLn("Achievements: Attempting token login...");
+#else
 		Console.WriteLn("Achievements: Attempting login with user '%s'...", username.c_str());
+#endif
 		s_login_request =
 			rc_client_begin_login_with_token(s_client, username.c_str(), api_token.c_str(), ClientLoginWithTokenCallback, nullptr);
 	}
@@ -1024,7 +1050,10 @@ bool Achievements::CreateClient(rc_client_t** client, std::unique_ptr<HTTPDownlo
 	(*http)->SetTimeout(SERVER_CALL_TIMEOUT);
 	(*http)->SetMaxActiveRequests(MAX_CONCURRENT_SERVER_CALLS);
 
-#ifdef PCSX2_DEVBUILD
+#ifdef ARMSX2_FRAMEWORK
+	// Info-level login messages include the player's account name.
+	rc_client_enable_logging(new_client, RC_CLIENT_LOG_LEVEL_WARN, ClientMessageCallback);
+#elif defined(PCSX2_DEVBUILD)
 	rc_client_enable_logging(new_client, RC_CLIENT_LOG_LEVEL_VERBOSE, ClientMessageCallback);
 #else
 	rc_client_enable_logging(new_client, RC_CLIENT_LOG_LEVEL_INFO, ClientMessageCallback);
@@ -1345,6 +1374,9 @@ void Achievements::FrameUpdate()
 
 void Achievements::ClientEventHandler(const rc_client_event_t* event, rc_client_t* client)
 {
+#ifdef ARMSX2_FRAMEWORK
+	ARMSX2::OnClientEvent(event);
+#endif
 	switch (event->type)
 	{
 		case RC_CLIENT_EVENT_RESET:
@@ -1626,7 +1658,11 @@ void Achievements::ClientLoadGameCallback(int result, const char* error_message,
 	}
 
 	UpdateGameSummary();
+#ifdef ARMSX2_FRAMEWORK
+	ARMSX2::OnGameLoaded(s_game_title, s_game_icon_url, s_game_summary);
+#else
 	DisplayAchievementSummary();
+#endif
 
 	Host::OnAchievementsRefreshed();
 }
@@ -2413,13 +2449,22 @@ void Achievements::ClientLoginWithTokenCallback(int result, const char* error_me
 
 	if (result != RC_OK)
 	{
+#ifdef ARMSX2_FRAMEWORK
+		DisableHardcoreMode();
+#else
 		ReportFmtError("Login failed: {}", error_message);
+#endif
 		Host::OnAchievementsLoginRequested(LoginRequestReason::TokenInvalid);
 		return;
 	}
 
 	ShowLoginSuccess(client);
 
+#ifdef ARMSX2_FRAMEWORK
+	// rcheevos resumes the pending disc request before invoking this callback.
+	if (s_load_game_request)
+		return;
+#endif
 	if (VMManager::HasValidVM())
 		BeginLoadGame();
 }

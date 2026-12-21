@@ -388,6 +388,10 @@ void intDoBranch(u32 target);
 void intIssueLikelyNotTaken();
 void intIssuePathBreak();
 
+// Hands the path to R5900FastInterp, whose blocks start fresh paths: ends the
+// open path, or returns false while a branch's delay slot is still due.
+bool intIssueBeginFastPath();
+
 // Interpret a single instruction at cpuRegs.pc (recompiler per-opcode fallback).
 // See the implementation in Interpreter.cpp for the contract.
 

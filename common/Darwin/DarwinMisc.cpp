@@ -45,6 +45,7 @@
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <xpc/xpc.h>
 #endif
 
@@ -57,10 +58,14 @@ static constexpr u32 CS_DEBUGGED_FLAG = 0x10000000u;
 static bool ReadCsFlags(u32* flags)
 {
 	*flags = 0;
+#if TARGET_OS_TV
+	return false; // The tvOS host only uses the interpreter.
+#else
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 	return syscall(SYS_csops, getpid(), 0, flags, sizeof(*flags)) == 0;
 #pragma clang diagnostic pop
+#endif
 }
 #endif
 
@@ -679,38 +684,17 @@ static const char* JitModeName(DarwinMisc::JitMode mode)
 }
 
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-// 1 or 0 from the device tree, -1 when it can't be read. A12-A14 on iOS 26 have
-// no TXM. IOKit has no iOS SDK header, so it is resolved by name (ported from ARMSX3).
-static int ReadTXMPresent()
+// Match the host's hardware identifier check, including its fallback for unknown devices.
+static bool ReadTXMPresent()
 {
-	using FromPathFn = mach_port_t (*)(mach_port_t, const char*);
-	using PropertyFn = CFTypeRef (*)(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
-	using ReleaseFn = kern_return_t (*)(mach_port_t);
-
-	void* iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-	if (!iokit)
-		return -1;
-	const auto from_path = reinterpret_cast<FromPathFn>(dlsym(iokit, "IORegistryEntryFromPath"));
-	const auto property = reinterpret_cast<PropertyFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
-	const auto release = reinterpret_cast<ReleaseFn>(dlsym(iokit, "IOObjectRelease"));
-	if (!from_path || !property || !release)
-		return -1;
-
-	const mach_port_t entry = from_path(MACH_PORT_NULL, "IODeviceTree:/chosen/memory-map");
-	if (entry == MACH_PORT_NULL)
-		return -1;
-	const CFTypeRef keys = property(entry, CFSTR("IORegistryEntryPropertyKeys"), kCFAllocatorDefault, 0);
-	release(entry);
-
-	int present = -1;
-	if (keys && CFGetTypeID(keys) == CFArrayGetTypeID())
-	{
-		const CFArrayRef array = static_cast<CFArrayRef>(keys);
-		present = CFArrayContainsValue(array, CFRangeMake(0, CFArrayGetCount(array)), CFSTR("TXM")) ? 1 : 0;
-	}
-	if (keys)
-		CFRelease(keys);
-	return present;
+	utsname info{};
+	if (uname(&info) != 0)
+		return false;
+	unsigned major = 0;
+	char delimiter = 0;
+	return (std::sscanf(info.machine, "iPhone%u%c", &major, &delimiter) == 2 ||
+	           std::sscanf(info.machine, "iPad%u%c", &major, &delimiter) == 2) &&
+	       delimiter == ',' && major >= 14;
 }
 
 static xpc_object_t JailbreakServerSend(xpc_object_t message)
@@ -985,7 +969,7 @@ DarwinMisc::JitMode DarwinMisc::DetectJitMode()
 	const int major = std::atoi(version);
 	// DolphiniOS's split: before iOS 26 every device flips pages, from 26 the
 	// executable side is never writable, and only TXM needs the debugger to prepare it.
-	const int txm = ReadTXMPresent();
+	const int txm = major >= 26 && ReadTXMPresent();
 	if (major < 26)
 		s_jit_mode = JitMode::Legacy;
 	else if (txm == 0)
@@ -1017,22 +1001,80 @@ DarwinMisc::JitMode DarwinMisc::GetJitMode()
 }
 
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-__attribute__((noinline, optnone))
-static void JIT26PrepareRegion(void* addr, size_t len)
+// The debugger prepares a single fixed-size code arena per process. Keep both
+// aliases alive across VM shutdowns, even when the next game uses the interpreter.
+static void* s_txm_rx = nullptr;
+static uintptr_t s_txm_rw = 0;
+static size_t s_txm_size = 0;
+static bool s_txm_requested = false;
+
+static void* MapTxmCode(size_t size)
 {
-	asm volatile("mov x0, %0\n"
-	             "mov x1, %1\n"
-	             "mov x16, #1\n"
-	             "brk #0xf00d\n"
-	             :: "r"(addr), "r"(len) : "x0", "x1", "x16", "memory");
+	memory_object_size_t length = size;
+	mach_port_t entry = MACH_PORT_NULL;
+	kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &length, 0,
+		MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &entry, MACH_PORT_NULL);
+	vm_address_t address = 0;
+	if (kr == KERN_SUCCESS && length == size)
+	{
+		kr = vm_map(mach_task_self(), &address, length, 0, VM_FLAGS_ANYWHERE, entry, 0, false,
+			VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_ALL, VM_INHERIT_COPY);
+	}
+	if (entry != MACH_PORT_NULL)
+		mach_port_deallocate(mach_task_self(), entry);
+	if (kr != KERN_SUCCESS || length != size)
+		return MAP_FAILED;
+	return reinterpret_cast<void*>(address);
 }
 
-__attribute__((noinline, optnone))
-static void JIT26Detach(void)
+// Keep the two universal.js commands together. No other VM work may run
+// between region preparation and debugger detach.
+static bool PrepareTxmCode(void* addr, size_t len)
 {
-	asm volatile("mov x16, #0\n"
-	             "brk #0xf00d\n"
-	             ::: "x16", "memory");
+	static thread_local sigjmp_buf trap;
+	static thread_local volatile sig_atomic_t armed = 0;
+	static struct sigaction previous = {};
+	struct sigaction action = {};
+	action.sa_handler = +[](int sig) {
+		if (armed)
+			siglongjmp(trap, 1);
+		sigaction(sig, &previous, nullptr);
+		raise(sig);
+	};
+	sigemptyset(&action.sa_mask);
+	if (sigsetjmp(trap, 1) != 0)
+	{
+		armed = 0;
+		sigaction(SIGTRAP, &previous, nullptr);
+		return false;
+	}
+	if (sigaction(SIGTRAP, &action, &previous) != 0)
+		return false;
+
+	const char* protocol = std::getenv("ARMSX2_JIT_PROTOCOL");
+	armed = 1;
+	if (protocol && std::strcmp(protocol, "legacy") == 0)
+	{
+		asm volatile("mov x0, %0\n"
+		             "mov x1, %1\n"
+		             "brk #0x69"
+		             :: "r"(addr), "r"(len) : "x0", "x1", "memory");
+	}
+	else
+	{
+		asm volatile("mov x0, %0\n"
+		             "mov x1, %1\n"
+		             "mov x16, #1\n"
+		             "brk #0xf00d\n"
+		             "mov x0, #0\n"
+		             "mov x1, #0\n"
+		             "mov x16, #0\n"
+		             "brk #0xf00d"
+		             :: "r"(addr), "r"(len) : "x0", "x1", "x16", "memory");
+	}
+	armed = 0;
+	sigaction(SIGTRAP, &previous, nullptr);
+	return true;
 }
 #endif
 
@@ -1156,140 +1198,35 @@ void* DarwinMisc::MmapCodeDualMap(size_t size)
 		return ptr;
 	}
 
-	void* rx_ptr = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
+	std::lock_guard<std::mutex> validation_lock(s_jit_validation_mutex);
+	const bool txm = mode == JitMode::LuckTXM;
+	if (g_code_rw_base != 0)
+		return nullptr;
+	if (txm && s_txm_requested)
+	{
+		if (!s_txm_rx || s_txm_size != size)
+			return nullptr;
+		g_code_rw_offset = static_cast<intptr_t>(s_txm_rw) - reinterpret_cast<intptr_t>(s_txm_rx);
+		g_code_rw_base = s_txm_rw;
+		g_code_rw_size = size;
+		std::fprintf(stderr, "@@JIT_ALLOC@@ dualmap_reuse rx=%p size=0x%zx\n", s_txm_rx, size);
+		return s_txm_rx;
+	}
+
+	void* rx_ptr = txm ? MapTxmCode(size) :
+	                    mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
 	if (rx_ptr == MAP_FAILED)
 	{
-		std::fprintf(stderr, "@@JIT_ALLOC@@ dualmap_rx_fail size=0x%zx err=%d\n", size, errno);
-		std::fflush(stderr);
+		std::fprintf(stderr, "@@JIT_ALLOC@@ dualmap_rx_fail size=0x%zx mode=%s\n", size, JitModeName(mode));
 		return nullptr;
 	}
-	std::fprintf(stderr, "@@JIT_ALLOC@@ dualmap_rx_ok rx=%p size=0x%zx mode=%s\n",
-		rx_ptr, size, JitModeName(mode));
-	std::fflush(stderr);
-
-	struct sigaction sa_brk_old = {};
-	if (mode == JitMode::LuckTXM)
+	if (txm)
 	{
-		static thread_local sigjmp_buf s_alloc_brk_jmp;
-		struct sigaction sa_brk = {};
-		sa_brk.sa_handler = +[](int) { siglongjmp(s_alloc_brk_jmp, 1); };
-		sigemptyset(&sa_brk.sa_mask);
-		sigaction(SIGTRAP, &sa_brk, &sa_brk_old);
-
-		const bool useLegacy = []() {
-			const char* proto = std::getenv("ARMSX2_JIT_PROTOCOL");
-			return proto && std::strcmp(proto, "legacy") == 0;
-		}();
-
-		std::fprintf(stderr, "@@JIT_ALLOC@@ txm_protocol=%s\n", useLegacy ? "legacy" : "universal");
-		std::fflush(stderr);
-
-		bool brk_ok = false;
-		if (useLegacy)
+		s_txm_requested = true;
+		if (!PrepareTxmCode(rx_ptr, size))
 		{
-			std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_begin rx=%p size=0x%zx\n", rx_ptr, size);
-			std::fflush(stderr);
-			if (sigsetjmp(s_alloc_brk_jmp, 1) == 0)
-			{
-				asm volatile("mov x0, %0\n"
-				             "mov x1, %1\n"
-				             "brk #0x69"
-				             :: "r"(rx_ptr), "r"(size) : "x0", "x1");
-				brk_ok = true;
-				std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_ok\n");
-				std::fflush(stderr);
-			}
-			else
-			{
-				std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_sigtrap\n");
-				std::fflush(stderr);
-			}
-		}
-		else // universal protocol
-		{
-			// Run TXM prepare on a worker thread with an 8-second timeout.
-			// The brk #0xf00d instruction can hang on large code regions; if it
-			// doesn't complete in 8 seconds, fall back to the Legacy brk #0x69 path.
-			std::atomic<bool> universal_done{false};
-			std::atomic<bool> universal_ok{false};
-
-			std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_universal_begin rx=%p size=0x%zx\n", rx_ptr, size);
-			std::fflush(stderr);
-
-			std::thread txm_worker([&]() {
-				if (sigsetjmp(s_alloc_brk_jmp, 1) == 0)
-				{
-					JIT26PrepareRegion(rx_ptr, size);
-					std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_universal_ok\n");
-					std::fflush(stderr);
-
-					std::fprintf(stderr, "@@JIT_ALLOC@@ txm_detach_begin\n");
-					std::fflush(stderr);
-					if (sigsetjmp(s_alloc_brk_jmp, 1) == 0)
-					{
-						JIT26Detach();
-						universal_ok.store(true);
-						std::fprintf(stderr, "@@JIT_ALLOC@@ txm_detach_ok\n");
-						std::fflush(stderr);
-					}
-					else
-					{
-						std::fprintf(stderr, "@@JIT_ALLOC@@ txm_detach_sigtrap\n");
-						std::fflush(stderr);
-					}
-				}
-				else
-				{
-					std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_universal_sigtrap\n");
-					std::fflush(stderr);
-				}
-				universal_done.store(true);
-			});
-			txm_worker.detach();
-
-			// Wait up to 8 seconds
-			for (int i = 0; i < 80; i++)
-			{
-				if (universal_done.load(std::memory_order_relaxed))
-					break;
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			}
-
-			if (universal_done.load() && universal_ok.load())
-			{
-				brk_ok = true;
-			}
-			else if (!universal_done.load())
-			{
-				// Worker hung — try Legacy fallback
-				std::fprintf(stderr, "@@JIT_ALLOC@@ txm_universal_timeout — falling back to legacy brk #0x69\n");
-				std::fflush(stderr);
-				// The worker thread is still running (hung). It's detached so it won't
-				// block shutdown, but the SIGTRAP handler is still installed. Try Legacy.
-				std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_begin rx=%p size=0x%zx\n", rx_ptr, size);
-				std::fflush(stderr);
-				if (sigsetjmp(s_alloc_brk_jmp, 1) == 0)
-				{
-					asm volatile("mov x0, %0\n"
-					             "mov x1, %1\n"
-					             "brk #0x69"
-					             :: "r"(rx_ptr), "r"(size) : "x0", "x1");
-					brk_ok = true;
-					std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_ok\n");
-					std::fflush(stderr);
-				}
-				else
-				{
-					std::fprintf(stderr, "@@JIT_ALLOC@@ txm_register_sigtrap\n");
-					std::fflush(stderr);
-				}
-			}
-			// else: universal completed but failed (sigtrap) — brk_ok stays false
-		}
-		if (!brk_ok)
-		{
-			munmap(rx_ptr, size);
-			sigaction(SIGTRAP, &sa_brk_old, nullptr);
+			vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(rx_ptr), size);
+			std::fprintf(stderr, "@@JIT_ALLOC@@ txm_prepare_failed\n");
 			return nullptr;
 		}
 	}
@@ -1305,8 +1242,6 @@ void* DarwinMisc::MmapCodeDualMap(size_t size)
 		std::fprintf(stderr, "@@JIT_ALLOC@@ dualmap_remap_fail kr=%d\n", kr);
 		std::fflush(stderr);
 		munmap(rx_ptr, size);
-		if (mode == JitMode::LuckTXM)
-			sigaction(SIGTRAP, &sa_brk_old, nullptr);
 		return nullptr;
 	}
 
@@ -1317,22 +1252,21 @@ void* DarwinMisc::MmapCodeDualMap(size_t size)
 		std::fflush(stderr);
 		vm_deallocate(mach_task_self(), rw_region, static_cast<vm_size_t>(size));
 		munmap(rx_ptr, size);
-		if (mode == JitMode::LuckTXM)
-			sigaction(SIGTRAP, &sa_brk_old, nullptr);
 		return nullptr;
 	}
 
+	if (txm)
 	{
-		std::lock_guard<std::mutex> validation_lock(s_jit_validation_mutex);
-		g_code_rw_offset = rw_ptr - static_cast<u8*>(rx_ptr);
-		g_code_rw_base = reinterpret_cast<uintptr_t>(rw_ptr);
-		g_code_rw_size = size;
+		s_txm_rx = rx_ptr;
+		s_txm_rw = rw_region;
+		s_txm_size = size;
 	}
+	g_code_rw_offset = static_cast<intptr_t>(rw_region) - static_cast<intptr_t>(target);
+	g_code_rw_base = rw_region;
+	g_code_rw_size = size;
 	std::fprintf(stderr, "@@JIT_ALLOC@@ dualmap_ok rx=%p rw=%p offset=%td size=0x%zx mode=%s\n",
 		rx_ptr, rw_ptr, g_code_rw_offset, size, JitModeName(mode));
 	std::fflush(stderr);
-	if (mode == JitMode::LuckTXM)
-		sigaction(SIGTRAP, &sa_brk_old, nullptr);
 	return rx_ptr;
 #endif
 }
@@ -1348,6 +1282,10 @@ void DarwinMisc::MunmapCodeDualMap(void* rx_ptr, size_t size)
 	g_code_rw_offset = 0;
 	g_code_rw_base = 0;
 	g_code_rw_size = 0;
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+	if (rx_ptr && rx_ptr == s_txm_rx)
+		return;
+#endif
 	if (rw_base && rw_offset != 0)
 		vm_deallocate(mach_task_self(), static_cast<vm_address_t>(rw_base), static_cast<vm_size_t>(rw_size));
 	if (rx_ptr)
@@ -1422,7 +1360,7 @@ int DarwinMisc::VerifyCodeExecutes(void* rx_ptr, size_t size)
 		HostSys::EndCodeWrite();
 		ready = true;
 	}
-	sys_icache_invalidate(exec, sizeof(stub));
+	sys_cache_control(kCacheFunctionPrepareForExecution, exec, sizeof(stub));
 
 	int value = -1;
 	s_selftest_signal = 0;

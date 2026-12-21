@@ -10,6 +10,7 @@
 #include "DebugTools/Breakpoints.h"
 #include "IopBios.h"
 #include "IopHw.h"
+#include "IopMem.h"
 #include "IopThread/EeBridge.h"
 
 using namespace R3000A;
@@ -205,6 +206,19 @@ void psxCheckMemcheck()
 ///////////////////////////////////////////
 // These macros are used to assemble the repassembler functions
 
+// The low 2 MiB are always ordinary IOP RAM. SIF and device reads must keep
+// their handlers even when the lookup table has a pointer for them.
+static __fi u32 ReadIopWord(u32 addr)
+{
+	const u32 phys = addr & 0x1fffffff;
+	if (phys < 0x200000 && !(phys & 3)) [[likely]]
+	{
+		if (const u32* word = iopVirtMemR<u32>(phys))
+			return *word;
+	}
+	return iopMemRead32(addr);
+}
+
 static __fi void execI()
 {
 	// This function is called for every instruction.
@@ -227,13 +241,62 @@ static __fi void execI()
 		}
 	}
 
-	psxRegs.code = iopMemRead32(psxRegs.pc);
+	psxRegs.code = ReadIopWord(psxRegs.pc);
 
 		PSXCPU_LOG("%s", disR3000AF(psxRegs.code, psxRegs.pc));
 
 	psxRegs.pc+= 4;
 	psxRegs.cycle++;
 
+	// Keep frequent operations in the dispatch loop. Leave all branches,
+	// exceptions and coprocessor operations to their existing handlers.
+	switch (psxRegs.code >> 26)
+	{
+		case 0:
+			switch (_Funct_)
+			{
+				case 0: if (_Rd_) _rRd_ = _u32(_rRt_) << _Sa_; return;
+				case 2: if (_Rd_) _rRd_ = _u32(_rRt_) >> _Sa_; return;
+				case 3: if (_Rd_) _rRd_ = _i32(_rRt_) >> _Sa_; return;
+				case 33: if (_Rd_) _rRd_ = _u32(_rRs_) + _u32(_rRt_); return;
+				case 35: if (_Rd_) _rRd_ = _u32(_rRs_) - _u32(_rRt_); return;
+				case 36: if (_Rd_) _rRd_ = _rRs_ & _rRt_; return;
+				case 37: if (_Rd_) _rRd_ = _rRs_ | _rRt_; return;
+				case 38: if (_Rd_) _rRd_ = _rRs_ ^ _rRt_; return;
+				case 42: if (_Rd_) _rRd_ = _i32(_rRs_) < _i32(_rRt_); return;
+				case 43: if (_Rd_) _rRd_ = _u32(_rRs_) < _u32(_rRt_); return;
+			}
+			break;
+		case 9: if (_Rt_) _rRt_ = _u32(_rRs_) + _Imm_; return;
+		case 10: if (_Rt_) _rRt_ = _i32(_rRs_) < _Imm_; return;
+		case 11: if (_Rt_) _rRt_ = _u32(_rRs_) < static_cast<u32>(_Imm_); return;
+		case 12: if (_Rt_) _rRt_ = _rRs_ & _ImmU_; return;
+		case 13: if (_Rt_) _rRt_ = _rRs_ | _ImmU_; return;
+		case 14: if (_Rt_) _rRt_ = _rRs_ ^ _ImmU_; return;
+		case 15: if (_Rt_) _rRt_ = psxRegs.code << 16; return;
+		case 35:
+		{
+			const u32 value = ReadIopWord(_u32(_rRs_) + _Imm_);
+			if (_Rt_) _rRt_ = value;
+			return;
+		}
+		case 43:
+		{
+			const u32 addr = _u32(_rRs_) + _Imm_;
+			const u32 phys = addr & 0x1fffffff;
+			// The interpreter has no cached instructions. JIT fallback still needs Clear().
+			if (phys < 0x200000 && !(phys & 3) && !(psxRegs.CP0.n.Status & 0x10000) && psxCpu == &psxInt)
+			{
+				if (u32* word = iopVirtMemW<u32>(phys))
+				{
+					*word = _rRt_;
+					return;
+				}
+			}
+			iopMemWrite32(addr, _rRt_);
+			return;
+		}
+	}
 	psxBSC[psxRegs.code >> 26]();
 }
 
@@ -287,6 +350,29 @@ static void intReset() {
 	intAlloc();
 }
 
+// A completed self jump with an empty delay slot has already tested interrupts.
+// Only skip whole pairs before the next counter, device event or timeslice end.
+// Leave the last iteration to doBranch so it still runs the normal event test.
+static __fi void SkipIdlePairs(u32 pc)
+{
+	if (psxRegs.iopCycleEE <= 16 || psxRegs.code != 0 || !EmuConfig.Speedhacks.WaitLoop ||
+		EmuConfig.Speedhacks.iopThread || !EmuConfig.Cpu.Recompiler.EnableFastInterp ||
+		(pc & 0x1fffffff) > 0x1ffff8 || (pc & 3) || pc == 0x1630 || pc + 4 == 0x1630)
+		return;
+
+	const u32 jump = ReadIopWord(pc);
+	if ((jump != 0x1000ffff && jump != (0x08000000 | ((pc >> 2) & 0x03ffffff))) || ReadIopWord(pc + 4) != 0)
+		return;
+
+	const u64 deadline = std::min(psxRegs.iopNextEventCycle, psxNextStartCounter + psxNextDeltaCounter);
+	if (deadline > psxRegs.cycle + 2)
+	{
+		const u64 pairs = std::min<u64>((deadline - psxRegs.cycle - 1) / 2, (psxRegs.iopCycleEE - 1) / 16);
+		psxRegs.cycle += pairs * 2;
+		psxRegs.iopCycleEE -= static_cast<s32>(pairs * 16);
+	}
+}
+
 static s32 intExecuteBlock( s32 eeCycles )
 {
 	psxRegs.iopBreak = 0;
@@ -296,6 +382,7 @@ static s32 intExecuteBlock( s32 eeCycles )
 	while (psxRegs.iopCycleEE > 0)
 	{
 		lastIOPCycle = psxRegs.cycle;
+		[[maybe_unused]] const u32 start_pc = psxRegs.pc;
 		if ((psxHu32(HW_ICFG) & 8) && ((psxRegs.pc & 0x1fffffffU) == 0xa0 || (psxRegs.pc & 0x1fffffffU) == 0xb0 || (psxRegs.pc & 0x1fffffffU) == 0xc0))
 			psxBiosCall();
 
@@ -319,6 +406,10 @@ static s32 intExecuteBlock( s32 eeCycles )
 		{ 
 			//default ps2 mode value
 			psxRegs.iopCycleEE -= (psxRegs.cycle - lastIOPCycle) * 8;
+#if !defined(PCSX2_DEVBUILD) && !defined(PCSX2_RECOMPILER_TESTS) && !defined(EXTRA_DEBUG)
+			if (psxRegs.pc == start_pc && psxRegs.cycle == lastIOPCycle + 2)
+				SkipIdlePairs(start_pc);
+#endif
 		}
 	}
 

@@ -68,8 +68,11 @@ static const ARMSX2IOSDeviceStatsCache& ARMSX2IOSRefreshDeviceStatsCacheLocked()
             Host::GetBaseIntSettingValue("ARMSX2iOS/UI", "OsdPreset", 0) != 0) : false;
 
     @autoreleasepool {
-        UIDevice* device = [UIDevice currentDevice];
-        const float battery = [device batteryLevel];
+#if TARGET_OS_TV
+        const float battery = -1.0f;
+#else
+        const float battery = UIDevice.currentDevice.batteryLevel;
+#endif
         const int battery_percent = (battery >= 0.0f) ? static_cast<int>(std::round(battery * 100.0f)) : -1;
         const NSProcessInfoThermalState thermal_state = [[NSProcessInfo processInfo] thermalState];
         const double app_ram_gb = ARMSX2IOSGetAppRAMGB();
@@ -132,8 +135,11 @@ extern "C" void ARMSX2_iOSCopyDeviceStats(int* outBatteryPercent, int* outTherma
     std::lock_guard<std::mutex> lock(s_device_stats_mutex);
     const auto& stats = ARMSX2IOSRefreshDeviceStatsCacheLocked();
     if (outBatteryPercent) {
-        UIDevice* device = [UIDevice currentDevice];
-        const float battery = [device batteryLevel];
+#if TARGET_OS_TV
+        const float battery = -1.0f;
+#else
+        const float battery = UIDevice.currentDevice.batteryLevel;
+#endif
         *outBatteryPercent = (battery >= 0.0f) ? static_cast<int>(std::round(battery * 100.0f)) : -1;
     }
     if (outThermalState) *outThermalState = stats.severity;

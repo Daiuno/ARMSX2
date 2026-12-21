@@ -371,7 +371,10 @@ void ARMSX2IOSSanitizeFolderSettings(SettingsInterface* si, const std::string& d
     };
 
     static constexpr FolderDefault defaults[] = {
+#if !defined(ARMSX2_FRAMEWORK)
+        // The framework host supplies its current shared BIOS directory on each boot.
         {"Bios", "bios", false},
+#endif
         {"Snapshots", "snaps", false},
         {"Savestates", "sstates", false},
         {"MemoryCards", "memcards", false},

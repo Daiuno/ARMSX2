@@ -161,21 +161,18 @@ add_custom_command(TARGET ARMSX2 POST_BUILD
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMSX2_FW_RESOURCES_DIR}/fonts $<TARGET_BUNDLE_DIR:ARMSX2>/Modules
 	COMMAND ${CMAKE_COMMAND} -E copy
 		${ARMSX2_FW_SHARED_RESOURCES}/GameIndex.yaml
-		${ARMSX2_FW_SHARED_RESOURCES}/RedumpDatabase.yaml
 		${ARMSX2_ROOT}/bin/resources-overlay/armsx2_overrides.yaml
 		${CMAKE_SOURCE_DIR}/assets/resources/patches.zip
+		# Metal shaders are precompiled. Ship the library and notices without the shader sources.
 		${ARMSX2_FW_METALLIB}
+		${CMAKE_CURRENT_SOURCE_DIR}/ShaderNotices.txt
 		${ARMSX2_FW_RESOURCES_DIR}/
 	COMMAND ${CMAKE_COMMAND} -E copy
 		${ARMSX2_FW_SHARED_RESOURCES}/fonts/Roboto-Regular.ttf
 		${ARMSX2_FW_SHARED_RESOURCES}/fonts/RobotoMono-Medium.ttf
-		${ARMSX2_FW_SHARED_RESOURCES}/fonts/Twemoji.Mozilla.ttf
 		${ARMSX2_FW_SHARED_RESOURCES}/fonts/fa-solid-900.ttf
 		${ARMSX2_FW_SHARED_RESOURCES}/fonts/promptfont.otf
 		${ARMSX2_FW_RESOURCES_DIR}/fonts/
-	COMMAND ${CMAKE_COMMAND} -E copy_directory ${ARMSX2_FW_SHARED_RESOURCES}/shaders ${ARMSX2_FW_RESOURCES_DIR}/shaders
-	# Metal reads shaders/common (CAS/FSR). The GL, Vulkan and D3D sources belong to renderers this build does not compile.
-	COMMAND ${CMAKE_COMMAND} -E rm -rf ${ARMSX2_FW_RESOURCES_DIR}/shaders/dx11 ${ARMSX2_FW_RESOURCES_DIR}/shaders/opengl ${ARMSX2_FW_RESOURCES_DIR}/shaders/vulkan
 	COMMAND ${CMAKE_COMMAND} -E copy_directory ${ARMSX2_FW_SHARED_RESOURCES}/upscale ${ARMSX2_FW_RESOURCES_DIR}/upscale
 	COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/module.modulemap
 		$<TARGET_BUNDLE_DIR:ARMSX2>/Modules/module.modulemap

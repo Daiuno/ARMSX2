@@ -6,7 +6,8 @@
 #include "GS/Renderers/Vulkan/GSLsfg.h"
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
-#include "GS/Renderers/Vulkan/VKPanelPolicy.h"
+#include "GS/PanelRecord.h"
+#include "PerformanceMetrics.h"
 #include "VMManager.h"
 
 #include "common/Assertions.h"
@@ -23,11 +24,8 @@
 #include <X11/Xlib.h>
 #endif
 
-#if defined(VK_USE_PLATFORM_ANDROID_KHR)
-#include <android/native_window.h>
-#endif
-
-#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+#ifdef __ANDROID__
+#include <android/api-level.h>
 #include <android/native_window.h>
 #endif
 
@@ -673,7 +671,10 @@ bool VKSwapChain::SelectPresentMode(VkSurfaceKHR surface, GSVSyncMode* vsync_mod
 			}
 			else if (CheckForMode(VK_PRESENT_MODE_MAILBOX_KHR))
 			{
+				// Android never offers immediate, and rebuilds the swap chain far more often.
+#ifndef __ANDROID__
 				WARNING_LOG("Immediate not supported for vsync-disabled, using mailbox.");
+#endif
 				*present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
 				*vsync_mode = GSVSyncMode::Mailbox;
 			}
@@ -734,7 +735,7 @@ bool VKSwapChain::SurfaceListsNoFormats(VkSurfaceKHR surface)
 		   format_count == 0;
 }
 
-bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
+bool VKSwapChain::CreateSwapChain()
 {
 	// Select swap chain format
 	std::optional<VkSurfaceFormatKHR> surface_format = SelectSurfaceFormat(m_surface);
@@ -742,7 +743,7 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 	// Arm's Wayland WSI sometimes gives a surface an empty format list that never refills. A new surface
 	// fetches them again, so drop the swap chain and recreate the surface.
 	static constexpr u32 MAX_EMPTY_SURFACE_RECREATES = 3;
-	for (u32 attempt = 1; !panel && !surface_format.has_value() && attempt <= MAX_EMPTY_SURFACE_RECREATES &&
+	for (u32 attempt = 1; !surface_format.has_value() && attempt <= MAX_EMPTY_SURFACE_RECREATES &&
 						  SurfaceListsNoFormats(m_surface);
 		 attempt++)
 	{
@@ -768,9 +769,6 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 		surface_format = SelectSurfaceFormat(m_surface);
 	}
 	if (!surface_format.has_value())
-		return false;
-
-	if (mode && !SelectPresentMode(m_surface, mode, &m_present_mode))
 		return false;
 
 	// Look up surface properties to determine image count and dimensions
@@ -821,14 +819,6 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 	{
 		const u32 extra = std::max<u32>(GSConfig.LsfgMultiplier, 2u) - 1u;
 		desired_image_count = std::max(desired_image_count, surface_capabilities.minImageCount + extra);
-	}
-
-	m_max_image_count = surface_capabilities.maxImageCount;
-	if (panel)
-	{
-		if (m_sized_for_frame_generation || (m_max_image_count && m_max_image_count < PanelSync::PanelQueue::Images))
-			return false;
-		desired_image_count = PanelSync::PanelQueue::Images;
 	}
 
 	u32 image_count = std::clamp<u32>(
@@ -933,7 +923,15 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 	VkSwapchainKHR old_swap_chain;
 	// RDNA4 experences a 2s delay in the following 2-3 vkAcquireNextImageKHR calls if we pass the old swapchain to the new one.
 	// Instead, pass null. This requires us to have freed the old image, which we already do with the swapchain maintenance extension.
-	if (GSDeviceVK::GetInstance()->IsDeviceAMD() && GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_swapchain_maintenance1)
+	bool destroy_first =
+		GSDeviceVK::GetInstance()->IsDeviceAMD() && GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_swapchain_maintenance1;
+#ifdef __ANDROID__
+	// Up to Android 10, vkDestroySwapchainKHR crashes on a swap chain that was presented with VK_GOOGLE_display_timing
+	// (Panel Sync, frame generation) and then replaced: it turns the timestamps off on the window, which is null by
+	// then. Destroyed before it is replaced, the swap chain still has its window.
+	destroy_first |= android_get_device_api_level() < 30;
+#endif
+	if (destroy_first)
 	{
 		vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, nullptr);
 		old_swap_chain = VK_NULL_HANDLE;
@@ -942,7 +940,14 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 		old_swap_chain = m_swap_chain;
 
 	m_swap_chain = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+	// No chain presents to the window until this one is made.
+	PanelSync::record.present_mode.store(-1, std::memory_order_relaxed);
+#endif
 
+	// The modes a present may switch to: only the one the chain is made with, since SetPresentMode makes a new chain.
+	// Attaching the list still matters. Without it Mesa's Wayland code gives a MAILBOX chain at least four images; with
+	// it the chain has the image_count chosen above.
 	// VK_EXT_swapchain_maintenance1 types/enums are aliases of VK_KHR_swapchain_maintenance1 types/enums.
 	const VkSwapchainPresentModesCreateInfoKHR modes_info{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR, nullptr, 1u, &m_present_mode};
 
@@ -1012,6 +1017,7 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 		LOG_VULKAN_ERROR(res, "vkCreateSwapchainKHR failed: ");
 		return false;
 	}
+	PerformanceMetrics::OnSwapChainCreated();
 
 	m_window_info.surface_width = std::max(1u, size.width);
 	m_window_info.surface_height = std::max(1u, size.height);
@@ -1070,6 +1076,12 @@ bool VKSwapChain::CreateSwapChain(bool panel, GSVSyncMode* mode)
 		if (!CreateSemaphore(&semaphore))
 			return false;
 	}
+
+#ifdef __ANDROID__
+	// For the panel lock, which runs only on a mailbox chain, and the problem report.
+	PanelSync::record.present_mode.store(static_cast<s32>(m_present_mode), std::memory_order_relaxed);
+	PanelSync::record.images.store(static_cast<u32>(m_images.size()), std::memory_order_relaxed);
+#endif
 
 	// One-shot log of the resolved swapchain config — useful for WSI-path diagnosis
 	// (e.g. comparing VK_KHR_display vs a Wayland surface on the same device).
@@ -1145,6 +1157,10 @@ void VKSwapChain::DestroySwapChain()
 	m_swap_chain = VK_NULL_HANDLE;
 	m_window_info.surface_width = 0;
 	m_window_info.surface_height = 0;
+#ifdef __ANDROID__
+	// No chain presents to the window now: the panel lock stops until one does again.
+	PanelSync::record.present_mode.store(-1, std::memory_order_relaxed);
+#endif
 }
 
 VkFormat VKSwapChain::GetTextureFormat() const
@@ -1195,8 +1211,6 @@ VkResult VKSwapChain::AcquireNextImage()
 			static_cast<unsigned long long>(ACQUIRE_TIMEOUT_NS / 1'000'000ull));
 		res = VK_ERROR_SURFACE_LOST_KHR;
 	}
-	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
-		PanelSync::InvalidatePresentation();
 	m_image_acquire_result = res;
 	return res;
 }
@@ -1234,7 +1248,7 @@ void VKSwapChain::ResetImageAcquireResult()
 	m_image_acquire_result.reset();
 }
 
-bool VKSwapChain::ResizeSwapChain(u32 new_width, u32 new_height, float new_scale, GSVSyncMode* mode)
+bool VKSwapChain::ResizeSwapChain(u32 new_width, u32 new_height, float new_scale)
 {
 	ReleaseCurrentImage();
 	DestroySwapChainImages();
@@ -1247,7 +1261,7 @@ bool VKSwapChain::ResizeSwapChain(u32 new_width, u32 new_height, float new_scale
 
 	m_window_info.surface_scale = new_scale;
 
-	if (!CreateSwapChain(false, mode))
+	if (!CreateSwapChain())
 	{
 		DestroySwapChain();
 		return false;
@@ -1266,25 +1280,21 @@ bool VKSwapChain::SetPresentMode(VkPresentModeKHR present_mode)
 	return RebuildSwapChain(present_mode);
 }
 
-bool VKSwapChain::RebuildSwapChain(VkPresentModeKHR present_mode, bool panel)
+bool VKSwapChain::RebuildSwapChain(VkPresentModeKHR present_mode)
 {
 	m_present_mode = present_mode;
-	const WindowInfo wi = m_window_info;
 	ReleaseCurrentImage();
 	DestroySwapChainImages();
-	if (!CreateSwapChain(panel))
+	if (!CreateSwapChain())
 	{
 		DestroySwapChain();
-		// Keep the native extent for the ordinary retry after a failed optional rebuild.
-		if (panel)
-			m_window_info = wi;
 		return false;
 	}
 
 	return true;
 }
 
-bool VKSwapChain::RecreateSurface(const WindowInfo& new_wi, GSVSyncMode* mode)
+bool VKSwapChain::RecreateSurface(const WindowInfo& new_wi)
 {
 	// Destroy the old swap chain, images, and surface.
 	DestroySwapChain();
@@ -1301,7 +1311,7 @@ bool VKSwapChain::RecreateSurface(const WindowInfo& new_wi, GSVSyncMode* mode)
 		return false;
 
 	// Finally re-create the swap chain
-	if (!CreateSwapChain(false, mode))
+	if (!CreateSwapChain())
 	{
 		DestroySwapChain();
 		return false;

@@ -19,6 +19,7 @@ constexpr u32 kPanVKDriver = 20;
 constexpr u32 kHoneykrispDriver = 26;
 constexpr u32 kRadvDriver = 3;
 constexpr u32 kImaginationDriver = 7;
+constexpr u32 kV3dvDriver = 19;
 
 constexpr u32 PackVulkanVersion(u32 major, u32 minor, u32 patch)
 {
@@ -41,6 +42,7 @@ struct Device
 	u32 driver_version = 0;
 	// VkPhysicalDevicePushDescriptorPropertiesKHR::maxPushDescriptors; 0 is "extension not enabled".
 	u32 max_push_descriptors = 0;
+	bool host_query_reset = false;
 };
 
 VulkanDeviceRules Rules(const Device& d)
@@ -53,6 +55,7 @@ VulkanDeviceRules Rules(const Device& d)
 	context.driver_version = d.driver_version;
 	context.driver_info = d.driver_info;
 	context.max_push_descriptors = d.max_push_descriptors;
+	context.host_query_reset = d.host_query_reset;
 	const GpuProfileSelection selection = GpuProfileDetector::Resolve("auto", std::string_view(), d.name, context);
 	return GpuProfileDetector::ResolveVulkanDeviceRules(selection, context, d.name);
 }
@@ -103,6 +106,9 @@ const Device kAppleM2 = {0x10005u, kHoneykrispDriver, "Apple M2 Max (G14C B1)", 
 	PackVulkanVersion(25, 3, 0)};
 const Device kRadv = {GpuVendorID::AMD, kRadvDriver, "AMD Radeon RX 7900 XTX (RADV NAVI31)", "Mesa 25.0", 0,
 	PackVulkanVersion(25, 0, 0)};
+// Raspberry Pi 5.
+const Device kV3dv = {GpuVendorID::Broadcom, kV3dvDriver, "V3D 7.1.7.0", "Mesa 26.3.0", 0x55701c33u,
+	PackVulkanVersion(26, 3, 0)};
 } // namespace
 
 TEST(GSVulkanDeviceRules, OnlyTheMaliG615HasBrokenTimestampQueries)
@@ -117,6 +123,20 @@ TEST(GSVulkanDeviceRules, OnlyTheMaliG615HasBrokenTimestampQueries)
 	Device renamed = kAdreno650Turnip;
 	renamed.name = "Mali-G615 MC6";
 	EXPECT_FALSE(Rules(renamed).broken_timestamp_queries);
+}
+
+// malisx2 answers timestamp queries on the G615, and its timer costs nothing there once the queries are reset from the
+// CPU. Arm's driver offers that reset too and keeps the rule.
+TEST(GSVulkanDeviceRules, MaliSX2WithHostQueryResetTimesTheGpuOnTheG615)
+{
+	Device d = kMaliSX2G615;
+	EXPECT_TRUE(Rules(d).broken_timestamp_queries);
+	d.host_query_reset = true;
+	EXPECT_FALSE(Rules(d).broken_timestamp_queries);
+
+	d = kRg477v;
+	d.host_query_reset = true;
+	EXPECT_TRUE(Rules(d).broken_timestamp_queries);
 }
 
 // Spin GPU During Readbacks measured no frame-time or CPU-time change on a Mali-G57 with malisx2,
@@ -159,6 +179,45 @@ TEST(GSVulkanDeviceRules, OnlyImaginationsDriverOrdersTheInputAttachmentRead)
 	EXPECT_FALSE(Rules(kRadv).ordered_input_attachment_read);
 	EXPECT_EQ(GpuProfileDetector::DescribeDeviceRules(Rules(kPowerVRCSeries)),
 		"avoid_feedback_loop_layout, ordered_input_attachment_read");
+}
+
+// V3DV reads a colour input attachment from the tile buffer from Mesa 26.3.0 on.
+TEST(GSVulkanDeviceRules, V3dvOrdersTheInputAttachmentReadFromMesa26_3)
+{
+	// Mesa reports a development tree as the release before it with patch 99, so 27.0.0-devel is 26.99.99.
+	for (const u32 version : {PackVulkanVersion(26, 3, 0), PackVulkanVersion(26, 3, 1), PackVulkanVersion(26, 99, 99),
+			 PackVulkanVersion(27, 0, 0)})
+	{
+		Device d = kV3dv;
+		d.driver_version = version;
+		EXPECT_EQ(GpuProfileDetector::DescribeDeviceRules(Rules(d)),
+			"avoid_feedback_loop_layout, ordered_input_attachment_read")
+			<< version;
+	}
+}
+
+// Before that the read is a texture read, which nothing orders without a barrier.
+TEST(GSVulkanDeviceRules, AnOlderV3dvKeepsTheFeedbackLoopLayout)
+{
+	// 26.2.99 is a 26.3.0-devel tree, which may be from before the change. 0 is a version that was never read.
+	for (const u32 version : {PackVulkanVersion(26, 2, 8), PackVulkanVersion(26, 2, 99), PackVulkanVersion(25, 3, 0), 0u})
+	{
+		Device d = kV3dv;
+		d.driver_version = version;
+		EXPECT_EQ(GpuProfileDetector::DescribeDeviceRules(Rules(d)), "none") << version;
+	}
+}
+
+// The rule is about the driver, not the GPU.
+TEST(GSVulkanDeviceRules, AnotherDriverOnABroadcomGpuIsNotV3dv)
+{
+	for (const u32 driver_id : {0u, kTurnipDriver, kPanVKDriver, kHoneykrispDriver, kImaginationDriver})
+	{
+		Device d = kV3dv;
+		d.driver_id = driver_id;
+		EXPECT_FALSE(Rules(d).avoid_feedback_loop_layout) << driver_id;
+		EXPECT_FALSE(Rules(d).ordered_input_attachment_read) << driver_id;
+	}
 }
 
 TEST(GSVulkanDeviceRules, OnlyAnR44p1DriverAvoidsTheFeedbackLoopLayout)
@@ -340,6 +399,9 @@ TEST(GSVulkanDeviceRules, DescribeNamesTheRulesThatAreTrue)
 		"broken_timestamp_queries, avoid_feedback_loop_layout, exempt_malisx2_push_descriptors, skip_readback_spin");
 	EXPECT_EQ(GpuProfileDetector::DescribeDeviceRules(Rules(kMaliSX2G615)),
 		"broken_timestamp_queries, avoid_feedback_loop_layout, avoid_push_descriptors, skip_readback_spin");
+	malisx2.host_query_reset = true;
+	EXPECT_EQ(GpuProfileDetector::DescribeDeviceRules(Rules(malisx2)),
+		"avoid_feedback_loop_layout, exempt_malisx2_push_descriptors, skip_readback_spin");
 }
 
 // Each flag has its own entry in the name table. A flag added to VulkanDeviceRules without one is

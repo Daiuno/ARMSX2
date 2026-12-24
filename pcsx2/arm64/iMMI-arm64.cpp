@@ -921,9 +921,9 @@ REC_FUNC(PDIVUW);
 static void recPMADDWLane(int dd, int ss, bool isSub)
 {
 	// armLoadEERegPtr: lane 0 (word 0) substitutes a pinned reg's mirror —
-	// required under lazy-dirty (memory lower half may be stale) and a free
-	// Ldr→Mov under write-through; lane 1 (word 2) is upper-half → memory is
-	// always canonical there and the helper falls through to the plain Ldr.
+	// required, because the lower half in memory may be stale; lane 1 (word 2)
+	// is upper-half → memory is always canonical there and the helper falls
+	// through to the plain Ldr.
 	armLoadEERegPtr(a64::w8, &cpuRegs.GPR.r[_Rs_].SL[ss]);
 	armLoadEERegPtr(a64::w9, &cpuRegs.GPR.r[_Rt_].SL[ss]);
 	armAsm->Smull(a64::x10, a64::w8, a64::w9);
@@ -950,10 +950,8 @@ static void recPMADDWLane(int dd, int ss, bool isSub)
 	{
 		// Rd.UD[dd] is the raw result: its low word is what LO keeps and its
 		// high word is what HI keeps. Through armStoreEERegPtr, NOT a raw Str:
-		// a raw store bypassed the pin mirror, leaving a pinned Rd's mirror
-		// stale after PMADDW/PMSUBW (latent under write-through — any
-		// pin-served read of Rd afterward saw the old value; fatal under
-		// lazy-dirty, where the seam flush then clobbered the result).
+		// a raw store leaves a pinned Rd's pin at the old value. Later reads of
+		// Rd get that, and the next pin flush writes it over the result.
 		armStoreEERegPtr(a64::x9, &cpuRegs.GPR.r[_Rd_].UD[dd]);
 	}
 }
@@ -1353,10 +1351,7 @@ void recQFSRV()
 	armAsm->Dup(RQSCRATCH.V16B(), RWSCRATCH);
 	armAsm->Add(RQSCRATCH3.V16B(), RQSCRATCH3.V16B(), RQSCRATCH.V16B());
 
-	// The table has to be a consecutive pair, which q30/q31 are. Emitted
-	// directly rather than through armEmitVTBL, whose assert rejects
-	// RQSCRATCH/RQSCRATCH2 as sources: it reserves them for the copy it makes
-	// when the pair is not consecutive, the one case this cannot hit.
+	// The table has to be a consecutive pair, which q30/q31 are.
 	mmiLoadReg(RQSCRATCH, _Rt_);  // table bytes 0..15
 	mmiLoadReg(RQSCRATCH2, _Rs_); // table bytes 16..31
 	armAsm->Tbl(RQSCRATCH3.V16B(), RQSCRATCH.V16B(), RQSCRATCH2.V16B(), RQSCRATCH3.V16B());

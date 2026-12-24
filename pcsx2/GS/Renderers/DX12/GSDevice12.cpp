@@ -1864,25 +1864,17 @@ void GSDevice12::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTextur
 		GetConvertPipeline(shader), filter, allow_discard);
 }
 
-void GSDevice12::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
+void GSDevice12::PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
 	PresentShader shader, Filter filter)
-{
-	DoStretchRect(static_cast<GSTexture12*>(sTex), sRect, nullptr, dRect,
-		m_present[static_cast<u32>(shader)].get(), filter, true);
-}
-
-void GSDevice12::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
-	PresentShader shader, float shaderTime, Filter filter)
 {
 	DisplayConstantBuffer cb;
 	cb.SetSource(sRect, sTex->GetSize());
-	cb.SetTarget(dRect, dTex ? dTex->GetSize() : GSVector2i(GetWindowWidth(), GetWindowHeight()));
-	cb.SetTime(shaderTime);
+	cb.SetTarget(dRect, GetWindowSize());
 	SetUtilityRootSignature();
 	SetUtilityPushConstants(&cb, sizeof(cb));
 
-	DoStretchRect(static_cast<GSTexture12*>(sTex), sRect, static_cast<GSTexture12*>(dTex), dRect,
-		m_present[static_cast<int>(shader)].get(), filter, true);
+	DoStretchRect(static_cast<GSTexture12*>(sTex), sRect, nullptr, dRect, m_present[static_cast<int>(shader)].get(),
+		filter, true);
 }
 
 void GSDevice12::DoUpdateCLUTTexture(
@@ -2731,20 +2723,6 @@ bool GSDevice12::GetSampler(D3D12DescriptorHandle* cpu_handle, GSHWDrawConfig::S
 	m_device.get()->CreateSampler(&sd, *cpu_handle);
 	m_samplers.emplace(ss.key, *cpu_handle);
 	return true;
-}
-
-void GSDevice12::ClearSamplerCache()
-{
-	ExecuteCommandList(false);
-	for (const auto& it : m_samplers)
-		m_sampler_heap_manager.Free(it.second.index);
-	m_samplers.clear();
-	InvalidateSamplerGroups();
-	InitializeSamplers();
-
-	m_utility_sampler_gpu = m_point_sampler_cpu;
-	m_tfx_samplers_handle_gpu.Clear();
-	m_dirty_flags |= DIRTY_FLAG_TFX_SAMPLERS;
 }
 
 bool GSDevice12::GetTextureGroupDescriptors(

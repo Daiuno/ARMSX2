@@ -263,15 +263,11 @@ void SettingsWindow::changeEvent(QEvent* event)
 {
 	QWidget::changeEvent(event);
 
-	// Auto-tune can save into the game's settings file while this window is open, and every change here saves the whole
-	// in-memory copy over it. Changes are saved as made, so the copy has nothing unsaved: re-read it on activation.
+	// Auto-tune can save into the game's settings file while this window is open. Changes made here are saved at once, so
+	// the in-memory copy has nothing unsaved: re-read it on activation.
 	if (m_sif && event->type() == QEvent::ActivationChange && isActiveWindow())
 	{
-		if (FileSystem::FileExists(m_sif->GetFileName().c_str()))
-		{
-			m_sif->Clear();
-			m_sif->Load();
-		}
+		QtHost::RereadGameSettings(m_sif.get());
 		if (m_emulation_settings)
 			m_emulation_settings->updateAutoTuneSummary();
 	}
@@ -344,6 +340,7 @@ void SettingsWindow::onCopyGlobalSettingsClicked()
 		return;
 	}
 
+	QtHost::RereadGameSettings(m_sif.get());
 	{
 		auto lock = Host::GetSettingsLock();
 		Pcsx2Config::CopyConfiguration(m_sif.get(), *Host::Internal::GetBaseSettingsLayer(), m_serial);
@@ -716,7 +713,7 @@ void SettingsWindow::saveAndReloadGameSettings()
 
 void SettingsWindow::openGamePropertiesDialog(const GameList::Entry* game, const std::string_view title, std::string serial, u32 disc_crc, bool is_elf, const char* category)
 {
-	std::string filename = VMManager::GetGameSettingsPath(!is_elf ? serial : std::string_view(), disc_crc);
+	std::string filename = VMManager::FindGameSettingsPath(!is_elf ? serial : std::string_view(), disc_crc);
 
 	// check for an existing dialog with this filename
 	for (SettingsWindow* dialog : s_open_game_properties_dialogs)

@@ -34,8 +34,6 @@ private:
 	bool BeginPresentFrame(bool frame_skip);
 	void EndPresentFrame();
 
-	u64 m_shader_time_start = 0;
-
 	std::string m_snapshot;
 	/// What the queued request asked for, 0 for a screenshot only. Distinct from m_dump_frames on
 	/// purpose: a request must never reach into a recording that is already running.
@@ -46,7 +44,7 @@ private:
 	/// Frames the open dump still owes. Owned by the recording, set once when it is created.
 	u32 m_dump_frames = 0;
 	u32 m_skipped_duplicate_frames = 0;
-	/// Manual frame-skip phase counter (Android "Frame Skip" 0..5). GS thread only.
+	/// Frame Skip's place in its round, counted in fields duplicate skipping keeps; 0 is presented. GS thread only.
 	u32 m_manual_frameskip_phase = 0;
 	/// The max-presented-FPS cap. GS thread only.
 	GSPresentCap m_present_cap;
@@ -58,6 +56,8 @@ private:
 	std::optional<GSFieldShow::Field> m_show_at_vsync;
 	/// A new picture was shown since the last vsync packet.
 	bool m_new_picture = false;
+	/// A field with a new picture was shown since the last present.
+	bool m_picture_since_present = false;
 	/// The presented-FPS cap left out the last show.
 	bool m_fps_cap_present_skip = false;
 
@@ -108,7 +108,6 @@ public:
 	/// Merges and presents a field, at its packet or later (GSFieldShow). Behind a drain of the back queue.
 	virtual void ShowField(const GSFieldShow::Field& show);
 	void SubmitVsync(u32 field, bool registers_written, const std::optional<GSFieldShow::Field>& show);
-	void ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec) override;
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

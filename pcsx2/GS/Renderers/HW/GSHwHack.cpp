@@ -8,8 +8,6 @@
 
 #include <cmath>
 
-static bool s_nativeres;
-
 // Per-game state for GSC hacks — reset on game change via ResetState().
 static bool s_irem_first_shuffle = false;
 static u32 s_burnout_state = 0;
@@ -197,38 +195,6 @@ bool GSHwHack::GSC_IRem(GSRendererHW& r, int& skip)
 	return true;
 }
 
-// Channel effect not properly supported yet
-bool GSHwHack::GSC_Manhunt2(GSRendererHW& r, int& skip)
-{
-	/*
-	 * The game readback RT as 8 bits index texture to apply a non-linear brightness/gamma correction on all channel
-	 * It could be written in HLE shader as:
-	 * out = blue_lut[in.blue] + green_lut[in.green] + blue_lut[in.blue]
-	 *
-	 * Unlike others games (which do all pages of a channel), man hunt apply the 3 channel corrections by page.
-	 * (in short it is loop index/loop page instead of loop page/loop index)
-	 *
-	 * It is very annoying to detect.So in order to fix the effect the best
-	 * solution will be to implement an alternate draw call and then skip the
-	 * useless gs draw call.
-	 *
-	 * Blue  Palette correction is located @ 0x3C08 (TEX0.CBP of the first draw call that will fire the effect)
-	 * Green Palette correction is located @ 0x3C04
-	 * Blue  Palette correction is located @ 0x3C00
-	 * Either we upload the data as a new texture or we could hardcode them in a shader
-	 *
-	 */
-	if (skip == 0)
-	{
-		if (RTME && RFBP == 0x03c20 && RFPSM == PSMCT32 && RTBP0 == 0x01400 && RTPSM == PSMT8)
-		{
-			skip = 640;
-		}
-	}
-
-	return true;
-}
-
 bool GSHwHack::GSC_SacredBlaze(GSRendererHW& r, int& skip)
 {
 	// Fix Sacred Blaze rendering glitches.
@@ -254,7 +220,7 @@ bool GSHwHack::GSC_GuitarHero(GSRendererHW& r, int& skip)
 	{
 		if (RTBW <= 4 && RTME && RFBW <= 4 && (r.m_context->TEX1.MMIN & 1) == 0)
 		{
-			r.ClearGSLocalMemory(r.m_context->offset.zb, r.m_r, 0);
+			r.ClearGSLocalMemory(r.m_context->offset.zb, r.m_r, 0, true);
 			r.SwPrimRender(r, RFBP != 0x2DC0, false);
 			skip = 1;
 		}
@@ -345,7 +311,7 @@ bool GSHwHack::GSC_NamcoGames(GSRendererHW& r, int& skip)
 {
 	if (skip == 0)
 	{
-		if (!s_nativeres && r.PRIM->PRIM == GS_SPRITE && RTME && RTEX0.TFX == 1 && RFPSM == RTPSM && RTPSM == PSMCT32 && RFBMSK == 0xFF000000 && r.m_index->tail > 2)
+		if (!r.m_nativeres && r.PRIM->PRIM == GS_SPRITE && RTME && RTEX0.TFX == 1 && RFPSM == RTPSM && RTPSM == PSMCT32 && RFBMSK == 0xFF000000 && r.m_index->tail > 2)
 		{
 			GSVertex* v = &r.m_vertex->buff[0];
 			// Don't enable hack on native res.
@@ -1461,7 +1427,6 @@ bool GSHwHack::MV_Ico(GSRendererHW& r)
 
 const GSHwHack::Entry<GSRendererHW::GSC_Ptr> GSHwHack::s_get_skip_count_functions[] = {
 	CRC_F(GSC_IRem),
-	CRC_F(GSC_Manhunt2),
 	CRC_F(GSC_MidnightClub3),
 	CRC_F(GSC_SacredBlaze),
 	CRC_F(GSC_GuitarHero),
@@ -1541,7 +1506,6 @@ void GSRendererHW::UpdateRenderFixes()
 	GSRenderer::UpdateRenderFixes();
 
 	m_nativeres = (GSConfig.UpscaleMultiplier == 1.0f);
-	s_nativeres = m_nativeres;
 	SetCullGrid(EngineCullGrid());
 
 	m_gsc = nullptr;

@@ -51,8 +51,11 @@ namespace MemcardBackup
 
 		constexpr int DEFLATE_LEVEL = 5;
 
-		// Everything that changes the backup folder or a card runs under this.
-		std::mutex s_store_mutex;
+		// Everything that changes the backup folder or a card runs under this. RestoreSnapshot() and BackUpCardNow()
+		// hold it from their check that no game runs until they are done, around the Store function that takes it
+		// too. A boot sets the VM's state first and then waits for this (WaitForRestore), so either it waits for them
+		// or they see it.
+		std::recursive_mutex s_store_mutex;
 
 		std::mutex s_handler_mutex;
 		RestorePromptHandler s_prompt_handler;
@@ -761,6 +764,36 @@ namespace MemcardBackup
 		return snap;
 	}
 
+	bool Store::BackUpBeforeReplacing(const std::string& card)
+	{
+		std::lock_guard lock(s_store_mutex);
+
+		const std::string card_path = CardPath(card);
+		std::string hash;
+		Error error;
+		if (!HashCard(card_path, &hash, &error))
+		{
+			Console.Warning("MemcardBackup: could not read %s to back it up: %s", card.c_str(), error.GetDescription().c_str());
+			return false;
+		}
+
+		const std::vector<Snapshot> existing = List(card);
+		if (!existing.empty() && existing.front().hash == hash)
+			return true;
+
+		// Before the snapshot and not after it: under a clock that has gone back the new one is not
+		// the newest, and pruning could delete it.
+		PruneLocked(card);
+
+		std::string why;
+		if (!WriteSnapshot(card, Reason::PreRestore, std::string(), Verify(card_path) == Health::Good, hash, &why).has_value())
+		{
+			Console.Warning("MemcardBackup: could not back up %s: %s", card.c_str(), why.c_str());
+			return false;
+		}
+		return true;
+	}
+
 	void Store::Prune(const std::string& card)
 	{
 		std::lock_guard lock(s_store_mutex);
@@ -1023,6 +1056,11 @@ namespace MemcardBackup
 		return reports;
 	}
 
+	void WaitForRestore()
+	{
+		std::lock_guard lock(s_store_mutex);
+	}
+
 	void OnCardsReopening()
 	{
 		OnCardsReopening(VMManager::GetState() == VMState::Initializing);
@@ -1052,6 +1090,7 @@ namespace MemcardBackup
 
 	Outcome BackUpCardNow(const std::string& card)
 	{
+		std::lock_guard lock(s_store_mutex);
 		if (VMManager::GetState() != VMState::Shutdown)
 			return Fail("Memory cards can only be backed up while no game is running.");
 		Store store = Store::ForDataRoot();
@@ -1064,6 +1103,7 @@ namespace MemcardBackup
 
 	Outcome RestoreSnapshot(const Snapshot& snapshot)
 	{
+		std::lock_guard lock(s_store_mutex);
 		if (VMManager::GetState() != VMState::Shutdown)
 			return Fail("A backup can only be restored while no game is running.");
 		return Store::ForDataRoot().Restore(snapshot);

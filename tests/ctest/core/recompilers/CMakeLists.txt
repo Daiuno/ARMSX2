@@ -29,6 +29,7 @@ add_pcsx2_test(recompiler_tests
 	iop_load_fastpath_tests.cpp
 	iop_cycle_accounting_tests.cpp
 	iop_frame_tests.cpp
+	iop_gte_tests.cpp
 	iop_jump_tests.cpp
 	iop_jump_target_tests.cpp
 	rec_error_exit_tests.cpp
@@ -40,6 +41,7 @@ add_pcsx2_test(recompiler_tests
 	iop_regalloc_pressure_tests.cpp
 	iop_multiblock_tests.cpp
 	iop_smc_tests.cpp
+	iop_smc_device_tests.cpp
 	iop_cop0_exception_tests.cpp
 	iop_irx_hle_tests.cpp
 	arm64_baseblocks_link_tests.cpp
@@ -256,7 +258,29 @@ add_pcsx2_test(recompiler_tests
 	vu_micro_guard_mask_console_tests.cpp
 	vu_micro_fmac_console_tests.cpp
 	vu_mul_deficit_tests.cpp
+	vm_reset_tests.cpp
 )
+
+# The reset tests open the GS thread with the null renderer, which loads its fonts from the source tree.
+set_source_files_properties(vm_reset_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
+
+if(ENABLE_PINE_DEBUGGER)
+	target_sources(recompiler_tests PRIVATE
+		ee_debugger_tests.cpp
+		ee_retire_tests.cpp
+		pine_step_tests.cpp
+		pine_control_proof_tests.cpp
+		pine_trace_proof_tests.cpp
+		pine_ee_slot_tests.cpp
+		pine_iop_slot_tests.cpp
+		pine_int_slot_tests.cpp
+		pine_access_tests.cpp
+		pine_code_tests.cpp
+		pine_dispatch_tests.cpp
+		pine_module_tests.cpp
+		iop_debugger_tests.cpp)
+endif()
 
 target_include_directories(recompiler_tests PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}

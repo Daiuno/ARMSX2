@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 yaps2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-// Unit suite for the GV-7 front->back SPSC ring (GS/GSBackQueue.h): capacity /
+// Unit suite for the front->back SPSC ring (GS/GSBackQueue.h): capacity /
 // FIFO / wraparound behavior single-threaded, tag round-trips through the
 // tagged record slots, a two-thread producer/consumer stress that checks
 // every value crosses in order exactly once, and the same with the producer
@@ -87,11 +87,11 @@ TEST(GsBackQueue, RecordSlotTagRoundTrip)
 	{
 		RecordSlot* slot = ring.BeginPush();
 		ASSERT_NE(slot, nullptr);
-		slot->type = RecordType::Vsync;
-		VsyncRecord* rec = slot->As<VsyncRecord>();
-		rec->field = 1;
-		rec->registers_written = true;
-		rec->idle_frame = false;
+		slot->type = RecordType::Move;
+		MoveRecord* rec = slot->As<MoveRecord>();
+		std::memset(rec, 0, sizeof(*rec));
+		rec->blit.DBP = 0x2a0;
+		rec->draw_serial = 7;
 		ring.CommitPush();
 	}
 	{
@@ -120,9 +120,9 @@ TEST(GsBackQueue, RecordSlotTagRoundTrip)
 
 	const RecordSlot* s = ring.Peek();
 	ASSERT_NE(s, nullptr);
-	EXPECT_EQ(s->type, RecordType::Vsync);
-	EXPECT_EQ(s->As<VsyncRecord>()->field, 1u);
-	EXPECT_TRUE(s->As<VsyncRecord>()->registers_written);
+	EXPECT_EQ(s->type, RecordType::Move);
+	EXPECT_EQ(s->As<MoveRecord>()->blit.DBP, 0x2a0u);
+	EXPECT_EQ(s->As<MoveRecord>()->draw_serial, 7u);
 	ring.Pop();
 
 	s = ring.Peek();

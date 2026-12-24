@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "DebugTools/PinePacket.h"
 #include "GSPace.h"
 #include "GS.h"
 #include "Gif_Unit.h"
@@ -143,6 +144,8 @@ __fi void vif1SetupTransfer()
 
 	if (!(vif1ch.transfer("Vif1 Tag", ptag)))
 		return;
+	if (PinePacket::Active()) [[unlikely]]
+		PinePacket::Chain(2, vif1ch.tadr, ptag->ID, ptag[0]._u32, ptag[1]._u32);
 
 	vif1ch.madr = ptag[1]._u32; //MADR = ADDR field + SPR
 	g_vif1Cycles += 1; // Add 1 g_vifCycles from the QW read for the tag
@@ -174,6 +177,8 @@ __fi void vif1SetupTransfer()
 
 		masked_tag._u64[0] = 0;
 		masked_tag._u64[1] = *((u64*)ptag + 1);
+		if (PinePacket::Active()) [[unlikely]]
+			PinePacket::TagPayload(&masked_tag._u64[1], &ptag[2]);
 
 		VIF_LOG("\tVIF1 SrcChain TTE=1, data = 0x%08x.%08x", masked_tag._u32[3], masked_tag._u32[2]);
 
@@ -259,9 +264,12 @@ __fi void vif1VUFinish()
 	vif1Regs.stat.VEW = false;
 	VIF_LOG("VU1 finished");
 
-	if (vif1.waitforvu)
+	const bool fifo_holds_data = vifFifoWords(1) != 0;
+	if (vif1.waitforvu || fifo_holds_data)
 	{
 		vif1.waitforvu = false;
+		if (fifo_holds_data && vifFifoGoesFirst(1))
+			return;
 		//Check if VIF is already scheduled to interrupt, if it's waiting, kick it :P
 		if ((cpuRegs.interrupt & ((1 << DMAC_VIF1) | (1 << DMAC_MFIFO_VIF))) == 0 && vif1ch.chcr.STR && !vif1Regs.stat.test(VIF1_STAT_VSS | VIF1_STAT_VIS | VIF1_STAT_VFS))
 		{
@@ -290,6 +298,10 @@ __fi void vif1Interrupt()
 		if (gifUnit.checkPaths(1, 0, 1))
 			gifUnit.Execute(false, true);
 	}
+
+	if (vifFifoGoesFirst(1))
+		return;
+
 	//Some games (Fahrenheit being one) start vif first, let it loop through blankness while it sets MFIFO mode, so we need to check it here.
 	if (dmacRegs.ctrl.MFD == MFD_VIF1)
 	{
@@ -373,6 +385,12 @@ __fi void vif1Interrupt()
 				return;
 			}
 		}
+	}
+
+	if (vifFifoWords(1) != 0) // it follows the command that interrupted, and comes before the DMA's data
+	{
+		CPU_INT(DMAC_VIF1, 4);
+		return;
 	}
 
 	vif1.vifstalled.enabled = false;
@@ -484,6 +502,8 @@ __fi void vif1Interrupt()
 
 void dmaVIF1()
 {
+	if (PinePacket::Active()) [[unlikely]]
+		PinePacket::Chain(2, 0, -1);
 	VIF_LOG("dmaVIF1 chcr = %lx, madr = %lx, qwc  = %lx\n"
 			"        tadr = %lx, asr0 = %lx, asr1 = %lx",
 		vif1ch.chcr._u32, vif1ch.madr, vif1ch.qwc,

@@ -131,6 +131,21 @@ bool INISettingsInterface::LoadForEdit()
 }
 #endif
 
+bool INISettingsInterface::Reload()
+{
+	m_save_on_destroy = false;
+	if (!FileSystem::FileExists(m_filename.c_str()))
+		return true;
+
+	// Read into a scratch copy first: a file that cannot be read must not leave this empty, because the next save would
+	// write that over the file.
+	if (!INISettingsInterface(m_filename).Load())
+		return false;
+
+	m_ini.Reset();
+	return Load();
+}
+
 bool INISettingsInterface::Save(Error* error)
 {
 	if (m_filename.empty())
@@ -173,6 +188,26 @@ bool INISettingsInterface::Save(Error* error)
 
 	m_dirty = false;
 	return true;
+}
+
+void INISettingsInterface::ApplyChanges(const INISettingsInterface& before, const INISettingsInterface& after)
+{
+	for (const INISettingsInterface* side : {&before, &after})
+	{
+		std::list<CSimpleIniA::Entry> sections;
+		side->m_ini.GetAllSections(sections);
+		for (const CSimpleIniA::Entry& section : sections)
+		{
+			std::list<CSimpleIniA::Entry> keys;
+			side->m_ini.GetAllKeys(section.pItem, keys);
+			for (const CSimpleIniA::Entry& key : keys)
+			{
+				const std::vector<std::string> value = after.GetStringList(section.pItem, key.pItem);
+				if (value != before.GetStringList(section.pItem, key.pItem))
+					SetStringList(section.pItem, key.pItem, value); // no value deletes the key
+			}
+		}
+	}
 }
 
 void INISettingsInterface::Clear()

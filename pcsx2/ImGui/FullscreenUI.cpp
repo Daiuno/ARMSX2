@@ -591,6 +591,7 @@ void FullscreenUI::Shutdown(bool clear_state)
 		ShutdownArcade();
 		ShutdownOnlinePatches();
 		ShutdownTexturePacks();
+		ShutdownAchievementsLogin();
 		s_cover_image_map.clear();
 		s_game_list_sorted_entries = {};
 		s_last_unsorted_entries = {};
@@ -601,6 +602,7 @@ void FullscreenUI::Shutdown(bool clear_state)
 		s_enabled_game_patch_cache = {};
 		s_game_patch_list = {};
 		s_graphics_adapter_list_cache = {};
+		s_graphics_adapter_list_renderer.reset();
 		s_current_game_title = {};
 		s_current_game_subtitle = {};
 		s_current_disc_serial = {};
@@ -742,34 +744,7 @@ void FullscreenUI::Render()
 	}
 	if (s_game_settings_changed.load(std::memory_order_relaxed))
 	{
-		if (s_game_settings_interface)
-		{
-			Error error;
-			s_game_settings_interface->RemoveEmptySections();
-
-			if (s_game_settings_interface->IsEmpty())
-			{
-				if (FileSystem::FileExists(s_game_settings_interface->GetFileName().c_str()) &&
-					!FileSystem::DeleteFilePath(s_game_settings_interface->GetFileName().c_str(), &error))
-				{
-					ImGuiFullscreen::OpenInfoMessageDialog(
-						FSUI_STR("Error"), fmt::format(FSUI_FSTR("An error occurred while deleting empty game settings:\n{}"),
-											   error.GetDescription()));
-				}
-			}
-			else
-			{
-				if (!s_game_settings_interface->Save(&error))
-				{
-					ImGuiFullscreen::OpenInfoMessageDialog(
-						FSUI_STR("Error"),
-						fmt::format(FSUI_FSTR("An error occurred while saving game settings:\n{}"), error.GetDescription()));
-				}
-			}
-
-			if (VMManager::HasValidVM())
-				Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
-		}
+		SaveGameSettings();
 		s_game_settings_changed.store(false, std::memory_order_release);
 	}
 
@@ -1830,7 +1805,7 @@ void FullscreenUI::DrawPauseMenu(MainWindowType type)
 				{
 					// skip second menu and go straight to cheevos if there's no lbs
 					if (!Achievements::HasLeaderboards())
-						OpenAchievementsWindow();
+						SwitchToAchievementsWindow();
 					else
 						OpenPauseSubMenu(PauseSubMenu::Achievements);
 				}
@@ -1901,10 +1876,10 @@ void FullscreenUI::DrawPauseMenu(MainWindowType type)
 					OpenPauseSubMenu(PauseSubMenu::None);
 
 				if (ActiveButton(FSUI_ICONSTR(ICON_FA_TROPHY, "Achievements"), false))
-					OpenAchievementsWindow();
+					SwitchToAchievementsWindow();
 
 				if (ActiveButton(FSUI_ICONSTR(ICON_FA_STOPWATCH, "Leaderboards"), false))
-					OpenLeaderboardsWindow();
+					SwitchToLeaderboardsWindow();
 			}
 			break;
 
@@ -1949,6 +1924,7 @@ void FullscreenUI::InitializePlaceholderSaveStateListEntry(SaveStateListEntry* l
 	li->path = {};
 	li->timestamp = 0;
 	li->slot = slot;
+	li->backup = false;
 	li->preview_texture = {};
 }
 
@@ -1966,9 +1942,15 @@ bool FullscreenUI::InitializeSaveStateListEntry(
 	li->title = fmt::format("{}##game_slot_{}", TinyString::from_format(FSUI_FSTR("{0} Slot {1}"), backup ? "Backup Save" : "Save", slot), slot);
 	li->summary = fmt::format(FSUI_FSTR("Saved {}"), TimeToPrintableString(sd.ModificationTime));
 	li->slot = slot;
+	li->backup = backup;
 	li->timestamp = sd.ModificationTime;
 	li->path = std::move(filename);
+	LoadSaveStateListEntryThumbnail(li);
+	return true;
+}
 
+void FullscreenUI::LoadSaveStateListEntryThumbnail(SaveStateListEntry* li)
+{
 	// Creates or releases device textures, whose pool the GS back thread also uses.
 	GSDrainBackQueue();
 	li->preview_texture.reset();
@@ -1987,8 +1969,6 @@ bool FullscreenUI::InitializeSaveStateListEntry(
 				g_gs_device->Recycle(li->preview_texture.release());
 		}
 	}
-
-	return true;
 }
 
 void FullscreenUI::ClearSaveStateEntryList()
@@ -2025,12 +2005,15 @@ u32 FullscreenUI::PopulateSaveStateListEntries(const std::string& title, const s
 
 bool FullscreenUI::OpenLoadStateSelectorForGame(const std::string& game_path)
 {
+	// The game that was closed last may still be being saved.
+	VMManager::WaitForSaveStateFlush();
+
 	auto lock = GameList::GetLock();
 	const GameList::Entry* entry = GameList::GetEntryForPath(game_path.c_str());
 	if (entry)
 	{
 		s_save_state_selector_loading = true;
-		if (PopulateSaveStateListEntries(entry->title.c_str(), entry->serial.c_str(), entry->crc) > 0)
+		if (PopulateSaveStateListEntries(entry->title, entry->GetSaveStateSerial(), entry->crc) > 0)
 		{
 			s_save_state_selector_open = true;
 			s_save_state_selector_resuming = false;
@@ -2065,6 +2048,8 @@ void FullscreenUI::CloseSaveStateSelector()
 	s_save_state_selector_submenu_index = -1;
 	s_save_state_selector_loading = false;
 	s_save_state_selector_resuming = false;
+	s_save_state_selector_leave_on_cancel = false;
+	s_save_state_selector_fast_boot.reset();
 	s_save_state_selector_game_path = {};
 }
 
@@ -2197,7 +2182,7 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
 							false, is_loading ? !Achievements::IsHardcoreModeActive() : true, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY))
 					{
 						if (is_loading)
-							DoLoadState(std::move(entry.path), entry.slot, false);
+							DoLoadState(std::move(entry.path), entry.slot, entry.backup);
 						else
 							DoSaveState(entry.slot);
 
@@ -2336,7 +2321,7 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
 				if (pressed)
 				{
 					if (is_loading)
-						DoLoadState(entry.path, entry.slot, false);
+						DoLoadState(entry.path, entry.slot, entry.backup);
 					else
 						DoSaveState(entry.slot);
 
@@ -2397,8 +2382,11 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
 
 bool FullscreenUI::OpenLoadStateSelectorForGameResume(const GameList::Entry* entry)
 {
+	// The game that was closed last may still be being saved.
+	VMManager::WaitForSaveStateFlush();
+
 	SaveStateListEntry slentry;
-	if (!InitializeSaveStateListEntry(&slentry, entry->title, entry->serial, entry->crc, -1))
+	if (!InitializeSaveStateListEntry(&slentry, entry->title, entry->GetSaveStateSerial(), entry->crc, -1))
 		return false;
 
 	CloseSaveStateSelector();
@@ -2407,6 +2395,20 @@ bool FullscreenUI::OpenLoadStateSelectorForGameResume(const GameList::Entry* ent
 	s_save_state_selector_loading = true;
 	s_save_state_selector_open = true;
 	s_save_state_selector_resuming = true;
+	return true;
+}
+
+bool FullscreenUI::OpenResumePrompt(const std::string& path, const std::string& serial, u32 crc, std::optional<bool> fast_boot)
+{
+	GameList::Entry entry;
+	entry.path = path;
+	entry.serial = serial;
+	entry.crc = crc;
+	if (!IsInitialized() || !OpenLoadStateSelectorForGameResume(&entry))
+		return false;
+
+	s_save_state_selector_leave_on_cancel = true;
+	s_save_state_selector_fast_boot = fast_boot;
 	return true;
 }
 
@@ -2449,7 +2451,7 @@ void FullscreenUI::DrawResumeStateSelector()
 
 		if (ActiveButton(FSUI_ICONSTR(ICON_FA_COMPACT_DISC, "Default Boot"), false))
 		{
-			DoStartPath(s_save_state_selector_game_path);
+			DoStartPath(s_save_state_selector_game_path, std::nullopt, s_save_state_selector_fast_boot);
 			is_open = false;
 		}
 
@@ -2457,7 +2459,7 @@ void FullscreenUI::DrawResumeStateSelector()
 		{
 			if (FileSystem::DeleteFilePath(entry.path.c_str()))
 			{
-				DoStartPath(s_save_state_selector_game_path);
+				DoStartPath(s_save_state_selector_game_path, std::nullopt, s_save_state_selector_fast_boot);
 				is_open = false;
 			}
 			else
@@ -2470,6 +2472,8 @@ void FullscreenUI::DrawResumeStateSelector()
 		{
 			ImGui::CloseCurrentPopup();
 			is_open = false;
+			if (s_save_state_selector_leave_on_cancel)
+				DoDesktopMode();
 		}
 		EndMenuButtons();
 
@@ -2481,11 +2485,7 @@ void FullscreenUI::DrawResumeStateSelector()
 
 	if (!is_open)
 	{
-		ClearSaveStateEntryList();
-		s_save_state_selector_open = false;
-		s_save_state_selector_loading = false;
-		s_save_state_selector_resuming = false;
-		s_save_state_selector_game_path = {};
+		CloseSaveStateSelector();
 	}
 	else
 	{
@@ -3118,7 +3118,7 @@ void FullscreenUI::HandleGameListOptions(const GameList::Entry* entry)
 		options.emplace_back(FSUI_ICONSTR(ICON_FA_STOPWATCH, "Reset Play Time"), false);
 	options.emplace_back(FSUI_ICONSTR(ICON_FA_SQUARE_XMARK, "Close Menu"), false);
 
-	const bool has_resume_state = VMManager::HasSaveStateInSlot(entry->serial.c_str(), entry->crc, -1);
+	const bool has_resume_state = VMManager::HasSaveStateInSlot(entry->GetSaveStateSerial().c_str(), entry->crc, -1);
 	OpenChoiceDialog(entry->GetTitle(s_prefer_english_titles).c_str(), false, std::move(options),
 		[has_resume_state, entry_path = entry->path, entry_serial = entry->serial, entry_title = entry->title, entry_played_time]
 		(s32 index, const std::string& title, bool checked) {
@@ -4367,7 +4367,6 @@ void FullscreenUI::ReportStateSaveError(const std::string& message, std::optiona
 
 #if 0
 // TRANSLATION-STRING-AREA-BEGIN
-TRANSLATE_NOOP("FullscreenUI", "Error");
 TRANSLATE_NOOP("FullscreenUI", "Could not find any CD/DVD-ROM devices. Please ensure you have a drive connected and sufficient permissions to access it.");
 TRANSLATE_NOOP("FullscreenUI", "Your memory card is still saving data.\n\nWARNING: Shutting down now can IRREVERSIBLY CORRUPT YOUR MEMORY CARD.\n\nYou are strongly advised to select 'No' and let the save finish.\n\nDo you want to shutdown anyway and IRREVERSIBLY CORRUPT YOUR MEMORY CARD?");
 TRANSLATE_NOOP("FullscreenUI", "No save present in this slot.");
@@ -4441,8 +4440,6 @@ TRANSLATE_NOOP("FullscreenUI", "Enter one or more cover image URL templates belo
 TRANSLATE_NOOP("FullscreenUI", "URLs:");
 TRANSLATE_NOOP("FullscreenUI", "Saves covers using the game's title instead of serial number.");
 TRANSLATE_NOOP("FullscreenUI", "Downloading covers...");
-TRANSLATE_NOOP("FullscreenUI", "An error occurred while deleting empty game settings:\n{}");
-TRANSLATE_NOOP("FullscreenUI", "An error occurred while saving game settings:\n{}");
 TRANSLATE_NOOP("FullscreenUI", "{} is not a valid disc image.");
 TRANSLATE_NOOP("FullscreenUI", "This Session: {}");
 TRANSLATE_NOOP("FullscreenUI", "All Time: {}");

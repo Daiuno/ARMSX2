@@ -7,29 +7,8 @@
 #include "GS/GSPng.h"
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <unordered_set>
-
-template <typename Fn>
-static void foreachBlock(const GSOffset& off, GSLocalMemory* mem, const GSVector4i& r, u8* dst, int dstpitch, int bpp, Fn&& fn)
-{
-	pxAssert(off.isBlockAligned(r));
-	GSOffset::BNHelper bn = off.bnMulti(r.left, r.top);
-	int right = r.right >> off.blockShiftX();
-	int bottom = r.bottom >> off.blockShiftY();
-
-	int offset = dstpitch << off.blockShiftY();
-	int xAdd = (1 << off.blockShiftX()) * (bpp / 8);
-
-	for (; bn.blkY() < bottom; bn.nextBlockY(), dst += offset)
-	{
-		for (int x = 0; bn.blkX() < right; bn.nextBlockX(), x += xAdd)
-		{
-			const u8* src = mem->BlockPtr(bn.value());
-			u8* read_dst = dst + x;
-			fn(read_dst, src);
-		}
-	}
-}
 
 //
 
@@ -65,6 +44,13 @@ GSLocalMemory::GSLocalMemory()
 
 	memset(m_vm8, 0, m_vmsize);
 
+	// Every GS memory shares the format table, and a second one can be made while other threads read it.
+	static std::once_flag s_format_table_once;
+	std::call_once(s_format_table_once, [this] { BuildFormatTable(); });
+}
+
+void GSLocalMemory::BuildFormatTable()
+{
 	MULTI_ISA_SELECT(GSLocalMemoryPopulateFunctions)(*this);
 
 	for (psm_t& psm : m_psm)
@@ -75,11 +61,8 @@ GSLocalMemory::GSLocalMemory()
 		psm.wp = &GSLocalMemory::WritePixel32;
 		psm.wpa = &GSLocalMemory::WritePixel32;
 		psm.rt = &GSLocalMemory::ReadTexel32;
-		psm.rta = &GSLocalMemory::ReadTexel32;
-		psm.wfa = &GSLocalMemory::WritePixel32;
 		psm.bpp = psm.trbpp = 32;
 		psm.pal = 0;
-		psm.cs = GSVector2i(8, 2);
 		psm.bs = GSVector2i(8, 8);
 		psm.pgs = GSVector2i(64, 32);
 		psm.msk = 0xff;
@@ -164,25 +147,6 @@ GSLocalMemory::GSLocalMemory()
 	m_psm[PSMZ16].rt = &GSLocalMemory::ReadTexel16Z;
 	m_psm[PSMZ16S].rt = &GSLocalMemory::ReadTexel16SZ;
 
-	m_psm[PSMCT24].rta = &GSLocalMemory::ReadTexel24;
-	m_psm[PSMCT16].rta = &GSLocalMemory::ReadTexel16;
-	m_psm[PSMCT16S].rta = &GSLocalMemory::ReadTexel16;
-	m_psm[PSMT8].rta = &GSLocalMemory::ReadTexel8;
-	m_psm[PSMT4].rta = &GSLocalMemory::ReadTexel4;
-	m_psm[PSMT8H].rta = &GSLocalMemory::ReadTexel8H;
-	m_psm[PSMT4HL].rta = &GSLocalMemory::ReadTexel4HL;
-	m_psm[PSMT4HH].rta = &GSLocalMemory::ReadTexel4HH;
-	m_psm[PSMZ24].rta = &GSLocalMemory::ReadTexel24;
-	m_psm[PSMZ16].rta = &GSLocalMemory::ReadTexel16;
-	m_psm[PSMZ16S].rta = &GSLocalMemory::ReadTexel16;
-
-	m_psm[PSMCT24].wfa = &GSLocalMemory::WritePixel24;
-	m_psm[PSMCT16].wfa = &GSLocalMemory::WriteFrame16;
-	m_psm[PSMCT16S].wfa = &GSLocalMemory::WriteFrame16;
-	m_psm[PSMZ24].wfa = &GSLocalMemory::WritePixel24;
-	m_psm[PSMZ16].wfa = &GSLocalMemory::WriteFrame16;
-	m_psm[PSMZ16S].wfa = &GSLocalMemory::WriteFrame16;
-
 	m_psm[PSGPU24].bpp = 16;
 	m_psm[PSMCT16].bpp = m_psm[PSMCT16S].bpp = 16;
 	m_psm[PSMT8].bpp = 8;
@@ -206,12 +170,6 @@ GSLocalMemory::GSLocalMemory()
 	m_psm[PSMCT24].fmt = m_psm[PSMZ24].fmt = PSM_FMT_24;
 	m_psm[PSMCT16].fmt = m_psm[PSMZ16].fmt = PSM_FMT_16;
 	m_psm[PSMCT16S].fmt = m_psm[PSMZ16S].fmt = PSM_FMT_16;
-
-	m_psm[PSGPU24].cs = GSVector2i(16, 2);
-	m_psm[PSMCT16].cs = m_psm[PSMCT16S].bs = GSVector2i(16, 2);
-	m_psm[PSMT8].cs = GSVector2i(16, 4);
-	m_psm[PSMT4].cs = GSVector2i(32, 4);
-	m_psm[PSMZ16].cs = m_psm[PSMZ16S].bs = GSVector2i(16, 2);
 
 	m_psm[PSGPU24].bs = GSVector2i(16, 8);
 	m_psm[PSMCT16].bs = m_psm[PSMCT16S].bs = GSVector2i(16, 8);
@@ -253,8 +211,6 @@ GSLocalMemory::~GSLocalMemory()
 	if (m_vm8)
 		GSFreeWrappedMemory(m_vm8, m_vmsize, 4);
 
-	for (auto& i : m_pomap)
-		_aligned_free(i.second);
 	for (auto& i : m_po4map)
 		_aligned_free(i.second);
 
@@ -262,59 +218,6 @@ GSLocalMemory::~GSLocalMemory()
 	{
 		delete[] i.second;
 	}
-}
-
-GSPixelOffset* GSLocalMemory::GetPixelOffset(const GIFRegFRAME& FRAME, const GIFRegZBUF& ZBUF)
-{
-	u32 fbp = FRAME.Block();
-	u32 zbp = ZBUF.Block();
-	u32 fpsm = FRAME.PSM;
-	u32 zpsm = ZBUF.PSM;
-	u32 bw = FRAME.FBW;
-
-	pxAssert(m_psm[fpsm].trbpp > 8 || m_psm[zpsm].trbpp > 8);
-
-	// "(psm & 0x0f) ^ ((psm & 0xf0) >> 2)" creates 4 bit unique identifiers for render target formats (only)
-
-	u32 fpsm_hash = (fpsm & 0x0f) ^ ((fpsm & 0x30) >> 2);
-	u32 zpsm_hash = (zpsm & 0x0f) ^ ((zpsm & 0x30) >> 2);
-
-	u32 hash = (FRAME.FBP << 0) | (ZBUF.ZBP << 9) | (bw << 18) | (fpsm_hash << 24) | (zpsm_hash << 28);
-
-	auto it = m_pomap.find(hash);
-
-	if (it != m_pomap.end())
-	{
-		return it->second;
-	}
-
-	GSPixelOffset* off = (GSPixelOffset*)_aligned_malloc(sizeof(GSPixelOffset), VECTOR_ALIGNMENT);
-
-	off->hash = hash;
-	off->fbp = fbp;
-	off->zbp = zbp;
-	off->fpsm = fpsm;
-	off->zpsm = zpsm;
-	off->bw = bw;
-
-	int fs = m_psm[fpsm].bpp >> 5;
-	int zs = m_psm[zpsm].bpp >> 5;
-
-	for (int i = 0; i < 2048; i++)
-	{
-		off->row[i].x = (int)m_psm[fpsm].info.pa(0, i, fbp, bw) << fs;
-		off->row[i].y = (int)m_psm[zpsm].info.pa(0, i, zbp, bw) << zs;
-	}
-
-	for (int i = 0; i < 2048; i++)
-	{
-		off->col[i].x = (m_psm[fpsm].info.pa(i, 0, 0, 32) - m_psm[fpsm].info.pa(0, 0, 0, 32)) << fs;
-		off->col[i].y = (m_psm[zpsm].info.pa(i, 0, 0, 32) - m_psm[zpsm].info.pa(0, 0, 0, 32)) << zs;
-	}
-
-	m_pomap[hash] = off;
-
-	return off;
 }
 
 GSPixelOffset4* GSLocalMemory::GetPixelOffset4(const GIFRegFRAME& FRAME, const GIFRegZBUF& ZBUF)
@@ -469,36 +372,101 @@ bool GSLocalMemory::IsPageAligned(u32 psm, const GSVector4i& rc)
 	return (rc & pgmsk).eq(GSVector4i::zero());
 }
 
+/// Whether the blocks of a page are numbered so that the top left block of any rectangle is its first and the bottom
+/// right block its last. The depth formats swap the halves of the page, and the 16S formats interleave its rows.
+static bool BlocksInReadingOrder(u32 psm)
+{
+	return !GSLocalMemory::m_psm[psm].depth && psm != PSMCT16S;
+}
+
+/// In a buffer narrower than a page every row of pages is the same memory. A rectangle that crosses from one row to the
+/// next is made one whole page high, so that its corners are in order again.
+static GSVector4i FoldPageRows(u32 bw, const GSVector2i& pgs, const GSVector4i& rect)
+{
+	if (static_cast<int>(bw * 64) >= pgs.x || ((rect.y ^ (rect.w - 1)) & ~(pgs.y - 1)) == 0)
+		return rect;
+	return GSVector4i(rect.x, 0, rect.z, pgs.y);
+}
+
+/// The first or last block of `part`, which lies inside one page. Not wrapped at the end of memory.
+static u32 OutermostBlock(u32 bp, u32 bw, u32 psm, const GSVector4i& part, bool last)
+{
+	const GSLocalMemory::psm_t& p = GSLocalMemory::m_psm[psm];
+	const GSOffset off(p.info, bp, bw, psm);
+	const bool base_on_page = (bp & (GS_BLOCKS_PER_PAGE - 1)) == 0;
+	if (psm != PSMCT16S && psm != PSMZ16S && base_on_page)
+	{
+		// A depth buffer. The right half of the page comes before the left, and the lower half before the upper. This runs
+		// for each target on each draw, and the search below is far too slow for that.
+		const int half_x = (part.x & ~(p.pgs.x - 1)) + p.pgs.x / 2;
+		const int half_y = (part.y & ~(p.pgs.y - 1)) + p.pgs.y / 2;
+		const bool split_x = part.x < half_x && part.z > half_x;
+		const bool split_y = part.y < half_y && part.w > half_y;
+		return last ? off.bnNoWrap((split_x ? half_x : part.z) - 1, (split_y ? half_y : part.w) - 1) :
+			off.bnNoWrap(split_x ? half_x : part.x, split_y ? half_y : part.y);
+	}
+
+	const int right = (part.z + p.bs.x - 1) / p.bs.x;
+	const int bottom = (part.w + p.bs.y - 1) / p.bs.y;
+	GSOffset::BNHelper bn = off.bnMulti(part.x, part.y);
+	u32 best = bn.valueNoWrap();
+	for (; bn.blkY() < bottom; bn.nextBlockY())
+	{
+		for (; bn.blkX() < right; bn.nextBlockX())
+			best = last ? std::max(best, bn.valueNoWrap()) : std::min(best, bn.valueNoWrap());
+	}
+	if (!p.depth || base_on_page)
+		return best;
+
+	// With the base off a page, the halves are swapped in the pages of memory and not in those of the rectangle, and
+	// the next page of the rectangle can hold the outermost block. It is in the same page of memory.
+	return last ? (best | (GS_BLOCKS_PER_PAGE - 1)) : (best & ~(GS_BLOCKS_PER_PAGE - 1));
+}
+
+u32 GSLocalMemory::FirstBlockNoWrap(u32 bp, u32 bw, u32 psm, const GSVector4i& r)
+{
+	const GSVector2i& pgs = m_psm[psm].pgs;
+	const GSVector4i rect = FoldPageRows(bw, pgs, r);
+	if (BlocksInReadingOrder(psm))
+		return GSOffset(m_psm[psm].info, bp, bw, psm).bnNoWrap(rect.x, rect.y);
+
+	// It is in the page of the top left corner.
+	const GSVector4i part(rect.x, rect.y, std::min(rect.z, (rect.x | (pgs.x - 1)) + 1), std::min(rect.w, (rect.y | (pgs.y - 1)) + 1));
+	return OutermostBlock(bp, bw, psm, part, false);
+}
+
+u32 GSLocalMemory::LastBlockNoWrap(u32 bp, u32 bw, u32 psm, const GSVector4i& r)
+{
+	const GSVector2i& pgs = m_psm[psm].pgs;
+	const GSVector4i rect = FoldPageRows(bw, pgs, r);
+	if (BlocksInReadingOrder(psm))
+		return GSOffset(m_psm[psm].info, bp, bw, psm).bnNoWrap(rect.z - 1, rect.w - 1);
+
+	// It is in the page of the bottom right corner.
+	const GSVector4i part(std::max(rect.x, (rect.z - 1) & ~(pgs.x - 1)), std::max(rect.y, (rect.w - 1) & ~(pgs.y - 1)), rect.z, rect.w);
+	return OutermostBlock(bp, bw, psm, part, true);
+}
+
 u32 GSLocalMemory::GetStartBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect)
 {
-	u32 result = m_psm[psm].info.bn(rect.x, rect.y, bp, bw); // Valid only for color formats
-
 	// If rect is page aligned, we can assume it's the start of the page. Z formats don't place block 0
 	// in the top-left, so we have to round them down.
 	const GSVector2i page_size = GSLocalMemory::m_psm[psm].pgs;
 	if ((rect.x & (page_size.x - 1)) == 0 && (rect.y & (page_size.y - 1)) == 0)
-	{
-		constexpr u32 page_mask = (1 << 5) - 1;
-		result &= ~page_mask;
-	}
+		return m_psm[psm].info.bn(rect.x, rect.y, bp, bw) & ~(GS_BLOCKS_PER_PAGE - 1);
 
-	return result;
+	return FirstBlockNoWrap(bp, bw, psm, rect) & (GS_MAX_BLOCKS - 1);
 }
 
 u32 GSLocalMemory::GetEndBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect)
 {
-	u32 result = m_psm[psm].info.bn(rect.z - 1, rect.w - 1, bp, bw); // Valid only for color formats
-
-	// If rect is page aligned, we can assume it's the start of the next block-1 as the max block position.
+	// If rect is page aligned, we can assume it ends on the last block of a page of memory.
 	// Using real end point for Z formats causes problems because it's a lower value.
 	const GSVector2i page_size = GSLocalMemory::m_psm[psm].pgs;
 	if ((rect.z & (page_size.x - 1)) == 0 && (rect.w & (page_size.y - 1)) == 0)
-	{
-		constexpr u32 page_mask = (1 << 5) - 1;
-		result = (((result + page_mask) & ~page_mask)) - 1;
-	}
+		return m_psm[psm].info.bn(rect.z - 1, rect.w - 1, bp, bw) | (GS_BLOCKS_PER_PAGE - 1);
 
-	return result;
+	return LastBlockNoWrap(bp, bw, psm, rect) & (GS_MAX_BLOCKS - 1);
 }
 
 u32 GSLocalMemory::GetUnwrappedEndBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect)

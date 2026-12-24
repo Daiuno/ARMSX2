@@ -12,6 +12,7 @@
 #include "ps2/BiosTools.h"
 #include "Recording/InputRecording.h"
 #include "Host.h"
+#include "IconsFontAwesome.h"
 #include "R3000A.h"
 #include "Common.h"
 #include "IopBios.h"
@@ -19,6 +20,10 @@
 #include "IopDma.h"
 #include "IopThread/OwnerAsserts.h"
 #include "VMManager.h"
+#ifdef ENABLE_PINE_DEBUGGER
+#include "DebugTools/PineMachine.h"
+#include "DebugTools/PineTrace.h"
+#endif
 
 #include "common/ARCADE.h"
 #include "common/BitUtils.h"
@@ -70,6 +75,31 @@ static __fi void SetSCMDResultSize(u8 size) noexcept
 	cdvd.SCMDResultPos = 0;
 	cdvd.sDataIn &= ~0x40;
 	memset(&cdvd.SCMDResultBuff[0], 0, size);
+}
+
+static bool s_wait_for_host_reads = false;
+
+void cdvdSetWaitForHostReads(bool wait)
+{
+	s_wait_for_host_reads = wait;
+}
+
+// Set once the player has been told that the image cannot be read, until the next reset.
+static bool s_unreadable_image_shown = false;
+
+// The last sector the log named as unreadable, until the next reset. A game may ask for it again at every frame.
+static u32 s_logged_unreadable_sector = UINT32_MAX;
+
+static void cdvdShowUnreadableImage()
+{
+	if (s_unreadable_image_shown || CDVDsys_GetSourceType() != CDVD_SourceType::Iso)
+		return;
+
+	s_unreadable_image_shown = true;
+	Host::AddIconOSDMessage("DiscImageUnreadable", ICON_FA_TRIANGLE_EXCLAMATION,
+		fmt::format(TRANSLATE_FS("CDVD", "Part of '{}' cannot be read. The file is probably damaged: copy it again, or dump the disc again."),
+			Path::GetDisplayFileName(CDVDsys_GetFile(CDVD_SourceType::Iso))),
+		Host::OSD_CRITICAL_ERROR_DURATION);
 }
 
 static void CDVDCancelReadAhead()
@@ -211,6 +241,11 @@ void cdvdLoadNVRAM()
 	{
 		s_mecha_version = Arcade::IsActive() ? ARCADE_MECHA_VERSION : DEFAULT_MECHA_VERSION;
 
+#ifdef ENABLE_PINE_DEBUGGER
+		if (PineDebug::SuppressFirmwareWrites())
+			return;
+#endif
+
 		ERROR_LOG("Failed to open or read MEC file at {}: {}, creating default.", Path::GetFileName(nvmfile),
 			error.GetDescription());
 		fp.reset();
@@ -223,6 +258,11 @@ void cdvdLoadNVRAM()
 
 void cdvdSaveNVRAM()
 {
+#ifdef ENABLE_PINE_DEBUGGER
+	if (PineDebug::SuppressFirmwareWrites())
+		return;
+#endif
+
 	// Cleared up front, not on success: a failing path (unwritable BIOS folder) would otherwise
 	// retry the full read-compare-write every single second for the rest of the session.
 	s_nvram_dirty = false;
@@ -727,16 +767,19 @@ s32 cdvdReadSubQ(s32 lsn, cdvdSubQ* subq) noexcept
 	return ret;
 }
 
+void cdvdUpdateMaxSector()
+{
+	cdvdTD td;
+	if (CDVD->getTD(0, &td) != -1)
+		cdvd.MaxSector = td.lsn;
+}
+
 static void cdvdDetectDisk()
 {
 	cdvd.DiscType = DoCDVDdetectDiskType();
 
 	if (cdvd.DiscType != 0)
-	{
-		cdvdTD td;
-		CDVD->getTD(0, &td);
-		cdvd.MaxSector = td.lsn;
-	}
+		cdvdUpdateMaxSector();
 }
 
 static void cdvdUpdateStatus(cdvdStatus NewStatus) noexcept
@@ -947,6 +990,8 @@ static uint cdvdBlockReadTime(CDVD_MODE_TYPE mode) noexcept
 void cdvdReset()
 {
 	std::memset(&cdvd, 0, sizeof(cdvd));
+	s_unreadable_image_shown = false;
+	s_logged_unreadable_sector = UINT32_MAX;
 
 	cdvd.DiscType = CDVD_TYPE_NODISC;
 	cdvd.Spinning = false;
@@ -1074,6 +1119,9 @@ bool SaveStateBase::cdvdFreeze()
 
 	if (IsLoading())
 	{
+		// The state holds the size of the image it was made with, which may not be the one mounted now.
+		cdvdUpdateMaxSector();
+
 		// Make sure the Cdvd source has the expected track loaded into the buffer.
 		// If cdvd.Readed is cleared it means we need to load the SeekToSector (ie, a
 		// seek is in progress!)
@@ -1371,7 +1419,15 @@ __fi void cdvdReadInterrupt()
 		{
 			while ((cdvd.ReadErr = DoCDVDgetBuffer(&cdr.Transfer[0])), cdvd.ReadErr == -2)
 			{
-				// not finished yet ... block on the read until it finishes.
+				if (!s_wait_for_host_reads && !g_InputRecording.isActive())
+				{
+					// The host is late with this sector, so the drive is too: look again a sector time from now.
+					// The game runs on meanwhile, as it does while a real drive seeks or retries.
+					cdvd.ReadErr = 0;
+					CDVDREAD_INT(cdvd.ReadTime);
+					return;
+				}
+
 				Threading::Sleep(0);
 				Threading::SpinWait();
 			}
@@ -1380,16 +1436,28 @@ __fi void cdvdReadInterrupt()
 		if (cdvd.ReadErr == -1)
 		{
 			cdvd.CurrentRetryCnt++;
+			const bool log = cdvd.CurrentSector != s_logged_unreadable_sector;
 
 			if (cdvd.CurrentRetryCnt <= cdvd.RetryCntMax)
 			{
-				ERROR_LOG("CDVD read err, retrying... (attempt {} of {})", cdvd.CurrentRetryCnt, cdvd.RetryCntMax);
+				// Once per command: a game may ask for as many as 256 attempts.
+				if (log && cdvd.CurrentRetryCnt == 1)
+					ERROR_LOG("CDVD read err, sector = {}, retrying up to {} times", cdvd.CurrentSector, cdvd.RetryCntMax);
 				cdvd.ReadErr = DoCDVDreadTrack(cdvd.CurrentSector, cdvd.ReadMode);
 				CDVDREAD_INT(cdvd.ReadTime);
+				return;
 			}
-			else
-				ERROR_LOG("CDVD READ ERROR, sector = {}", cdvd.CurrentSector);
 
+			if (log)
+				ERROR_LOG("CDVD READ ERROR, sector = {}", cdvd.CurrentSector);
+			s_logged_unreadable_sector = cdvd.CurrentSector;
+			cdvdShowUnreadableImage();
+			cdvd.Error = 0x30; // Problem occurred during read
+			cdvd.Reading = 0;
+			cdvdUpdateReady(CDVD_DRIVE_READY | CDVD_DRIVE_ERROR);
+			cdvdUpdateStatus(CDVD_STATUS_PAUSE);
+			CDVDCancelReadAhead();
+			cdvdSetIrq();
 			return;
 		}
 
@@ -2127,6 +2195,10 @@ static void cdvdWrite04(u8 rt)
 			CDVD_LOG("CDRead > startSector=%d, seekTo=%d nSectors=%d, RetryCnt=%x, Speed=%dx(%s), ReadMode=%x(%x) SpindleCtrl=%x",
 				cdvd.CurrentSector, cdvd.SeekToSector, cdvd.SectorCnt, cdvd.RetryCntMax, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) ? "CAV" : "CLV", cdvd.ReadMode, cdvd.NCMDParamBuff[10], cdvd.SpindlCtrl);
 
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+			PineTrace::DiscRead(PineTrace::DiscCommand::CD, cdvd.SeekToSector, cdvd.SectorCnt,
+				cdvd.BlockSize, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) != 0);
+#endif
 			if (EmuConfig.CdvdVerboseReads)
 				Console.WriteLn(Color_Gray, "CDRead: Reading Sector %07d (%03d Blocks of Size %d) at Speed=%dx(%s) Spindle=%x",
 					cdvd.SeekToSector, cdvd.SectorCnt, cdvd.BlockSize, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) ? "CAV" : "CLV", cdvd.SpindlCtrl);
@@ -2225,6 +2297,10 @@ static void cdvdWrite04(u8 rt)
 			CDVD_LOG("CDRead > startSector=%d, seekTo=%d, nSectors=%d, RetryCnt=%x, Speed=%dx(%s), ReadMode=%x(%x) SpindleCtrl=%x",
 				cdvd.CurrentSector, cdvd.SeekToSector, cdvd.SectorCnt, cdvd.RetryCntMax, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) ? "CAV" : "CLV", cdvd.ReadMode, cdvd.NCMDParamBuff[10], cdvd.SpindlCtrl);
 
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+			PineTrace::DiscRead(PineTrace::DiscCommand::Audio, cdvd.SeekToSector, cdvd.SectorCnt,
+				cdvd.BlockSize, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) != 0);
+#endif
 			if (EmuConfig.CdvdVerboseReads)
 				Console.WriteLn(Color_Gray, "CdAudioRead: Reading Sector %07d (%03d Blocks of Size %d) at Speed=%dx(%s) Spindle=%x",
 					cdvd.CurrentSector, cdvd.SectorCnt, cdvd.BlockSize, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) ? "CAV" : "CLV", cdvd.SpindlCtrl);
@@ -2320,6 +2396,10 @@ static void cdvdWrite04(u8 rt)
 			CDVD_LOG("DvdRead > startSector=%d, seekTo=%d nSectors=%d, RetryCnt=%x, Speed=%dx(%s), ReadMode=%x(%x) SpindleCtrl=%x",
 				cdvd.CurrentSector, cdvd.SeekToSector, cdvd.SectorCnt, cdvd.RetryCntMax, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) ? "CAV" : "CLV", cdvd.ReadMode, cdvd.NCMDParamBuff[10], cdvd.SpindlCtrl);
 
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+			PineTrace::DiscRead(PineTrace::DiscCommand::DVD, cdvd.SeekToSector, cdvd.SectorCnt,
+				cdvd.BlockSize, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) != 0);
+#endif
 			if (EmuConfig.CdvdVerboseReads)
 				Console.WriteLn(Color_Gray, "DvdRead: Reading Sector %07d (%03d Blocks of Size %d) at Speed=%dx(%s) SpindleCtrl=%x",
 					cdvd.SeekToSector, cdvd.SectorCnt, cdvd.BlockSize, cdvd.Speed, (cdvd.SpindlCtrl & CDVD_SPINDLE_CAV) ? "CAV" : "CLV", cdvd.SpindlCtrl);
@@ -2345,6 +2425,7 @@ static void cdvdWrite04(u8 rt)
 			DevCon.WriteLn("CDGetToc Param[0]=%d, Param[1]=%d", cdvd.NCMDParamBuff[0], cdvd.NCMDParamBuff[1]);
 			//}
 			cdvdGetToc(iopPhysMem(HW_DMA3_MADR));
+			iopMemClearCode(HW_DMA3_MADR, 2048); // the longest table, a DVD's
 			cdvdSetIrq();
 			HW_DMA3_CHCR &= ~0x01000000;
 			psxDmaInterrupt(3);

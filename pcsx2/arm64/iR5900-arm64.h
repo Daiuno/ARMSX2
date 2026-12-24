@@ -37,14 +37,12 @@
 // code; armFlushCycleDelta/armReloadCycleDelta convert at the JIT↔C seams.
 // nextEventCycle is only written by C code (cpuSetNextEventDelta & co.),
 // which can only run inside those seams, so a fresh reload after every
-// cycle/event-touching call keeps the delta exact. (The one exception is
-// recSafeExitExecution's cross-thread `nextEventCycle = 0` exit poke: the
-// in-register delta doesn't see it, so the exit lands at the previously
-// scheduled event — worst case ~one hblank later — instead of the very
-// next block tail. recEventTest still observes eeRecExitRequested.)
+// cycle/event-touching call keeps the delta exact. Another thread must not
+// write either counter: an exit request (recSafeExitExecution) only sets
+// eeRecExitRequested, which recEventTest reads at the next event.
 #define RECCYCLE vixl::aarch64::x25
-// x22/x23/x29 + x26/x27/x21: Write-through pinned read-cache for the hottest
-// guest GPRs (kEEPinTable below is the single source of truth):
+// x22/x23/x29 + x26/x27/x21 + x12/x13/x11: pinned homes for the hottest guest
+// GPRs (kEEPinTable below is the single source of truth):
 //   x22 = cpuRegs.GPR.r[29].UD[0]  ($sp)
 //   x23 = cpuRegs.GPR.r[31].UD[0]  ($ra)
 //   x29 = cpuRegs.GPR.r[2].UD[0]   ($v0 — hottest EE reg: 20.3% of dynamic
@@ -80,8 +78,8 @@
 // because every path that can run under a live EE JIT session preserves
 // it: fastjmp_set/jmp save/restore it around the whole session
 // (FastJmp.cpp), C callees preserve it per AAPCS, the mVU dispatcher
-// Stp/Ldp's x29/x30 (microVU-arm64.cpp), the IOP dispatcher uses
-// armBeginStackFrame, and the VIF unpack dynarec emits no x29 references.
+// Stp/Ldp's x29/x30 (microVU-arm64.cpp), the IOP dispatcher saves both in
+// iopBeginStackFrame, and the VIF unpack dynarec emits no x29 references.
 // The known cost: FP-based stack unwinds through JIT frames read a guest
 // value as a frame chain — harmless (we profile via perf jitdump, not FP
 // walks).
@@ -101,11 +99,10 @@
 // reference no x26/x27 directly (verified across microVU_*-arm64).
 //
 // x21 doubles as the IOP's RPSXSTATE: IOP EnterRecompiledCode establishes
-// it INSIDE armBeginStackFrame's x19-x28 save, and IOP execution is
+// it inside iopBeginStackFrame, which saves x21, and IOP execution is
 // reachable from a live EE session only through C seams — so the EE pin
-// rides through IOP runs exactly like x22 does. Every save site pairs x21
-// with x22 in the same Stp (FastJmp.cpp, armBeginStackFrame, the mVU
-// dispatcher prologue). mVU's gprF1 (w21, micro-mode status-flag
+// rides through IOP runs. FastJmp.cpp and the mVU dispatcher prologue save
+// it too. mVU's gprF1 (w21, micro-mode status-flag
 // instance) is dispatcher-saved and never referenced by macro-mode emit
 // bodies (flag setup/exit thunks are micro-only paths).
 //
@@ -439,9 +436,8 @@ void armMergeEEResidentIntoQuad(const vixl::aarch64::VRegister& q, int gpr);
 
 static __fi void armLoadEERegPtrRaw(const vixl::aarch64::CPURegister& reg, const void* field)
 {
-	// Pinned guest GPR: serve the read from the mirror register. Write-through
-	// keeps mirror == memory; lazy-dirty keeps the mirror NEWEST — either way
-	// the mirror is authoritative for the lower 64 bits.
+	// Pinned guest GPR: serve the read from the pin. It is authoritative for the
+	// lower 64 bits; memory can be older.
 	int off;
 	if (const EEPinnedGPR* pin = armEEPinForPtr(field, &off); pin && reg.IsRegister())
 	{
@@ -508,35 +504,10 @@ static __fi void armStoreEERegPtrRaw(const vixl::aarch64::CPURegister& reg, cons
 	else
 		armStorePtr(reg, field);
 
-	// Write-through: keep the pin mirror equal to the memory just written.
-	// (Also the lazy-dirty odd-shape tail: memory was made fully current
-	// above, so the reload below re-canonicalizes the mirror.)
+	// Odd store shape (vector reg / sub-word): memory was made fully current
+	// above, so reload the mirror from it.
 	if (pin)
-	{
-		if (reg.IsRegister())
-		{
-			const vixl::aarch64::Register src(reg);
-			if (off == 0 && reg.Is64Bits())
-			{
-				if (!src.Is(pin->host))
-					armAsm->Mov(pin->host, src);
-				return;
-			}
-			if (off == 0 && reg.Is32Bits())
-			{
-				armAsm->Bfi(pin->host, src.X(), 0, 32);
-				return;
-			}
-			if (off == 4 && reg.Is32Bits())
-			{
-				armAsm->Bfi(pin->host, src.X(), 32, 32);
-				return;
-			}
-		}
-		// Odd store shape (vector reg / sub-word): reload the mirror from the
-		// just-written canonical memory.
 		armAsm->Ldr(pin->host, armCpuRegMem(&cpuRegs.GPR.r[pin->gpr].UD[0]));
-	}
 }
 
 #ifdef PCSX2_DEVBUILD
@@ -624,25 +595,11 @@ static __fi void armLd1rVU0(const vixl::aarch64::VRegister& vt, const void* fiel
 	armAsm->Ld1r(vt, vixl::aarch64::MemOperand(RSCRATCHADDR));
 }
 
-extern u32 maxrecmem;
-
-// PS2 FPU add/sub guard-bit masking is emitted one of two equivalent ways,
-// chosen at build time by FPU_GUARD_MASK_STUB:
-//   0 = masking inlined into each add/sub block
-//   1 = masking emitted once as a shared stub, reached by a bl
-#ifndef FPU_GUARD_MASK_STUB
-#define FPU_GUARD_MASK_STUB 0
-#endif
-#if FPU_GUARD_MASK_STUB
-extern const void* g_fpuGuardMaskStub;
-#endif
-
 void cop2DynGenModelStubs();
 void fpuDynGenModelStubs();
 
 extern u32 pc;             // recompiler pc
 extern int g_branch;       // set for branch
-extern u32 target;         // branch target
 extern u32 s_nBlockCycles; // cycles of current block recompiling
 // A branch emitter that restored s_nBlockCycles to its fork point by hand (a
 // swapped delay slot has no LoadBranchState) lets the second arm charge its
@@ -665,25 +622,9 @@ void recEeIssueForkRestored();
 		recCall(Interp::f); \
 	}
 
-#define REC_FUNC_DEL(f, delreg) \
-	void rec##f() \
-	{ \
-		if ((delreg) > 0) \
-			_deleteEEreg(delreg, 1); \
-		recCall(Interp::f); \
-	}
-
 #define REC_SYS(f) \
 	void rec##f() \
 	{ \
-		recBranchCall(Interp::f); \
-	}
-
-#define REC_SYS_DEL(f, delreg) \
-	void rec##f() \
-	{ \
-		if ((delreg) > 0) \
-			_deleteEEreg(delreg, 1); \
 		recBranchCall(Interp::f); \
 	}
 
@@ -723,7 +664,7 @@ void LoadBranchState();
 // emits the inverted shape — branch OUT to a cold taken side exit, compile the
 // delay slot inline, and fall through into the rest of the block — instead of
 // the two-arm terminal fork. Side exits snapshot the compile state at the
-// branch and are outlined after the block tail (recEmitPendingSideExits),
+// branch and are outlined after the block tail (recEmitColdSideExits),
 // where each restores its snapshot, compiles the taken-path delay slot, and
 // emits the normal flush + event-check + linked-B tail.
 bool recSuperblockIsContSite(u32 branch_pc);
@@ -787,11 +728,8 @@ enum class EeChargeForm : u8
 
 u32 scaleblockcycles_clear(EeChargeForm form);
 
-// Cycle-charge accessors, for sizing a cycle-rate transition: the reset cost
-// and the charge-site and block counts the in-place repair works over.
-
-// The most recent EE recompiler reset's own duration, in GetCPUTicks() units.
-u64 recEeGetLastResetTicks();
+// Cycle-charge accessors, for sizing a cycle-rate transition: the charge-site
+// and block counts the in-place repair works over.
 
 // Cycle-charge sites emitted since the last reset, and blocks registered right
 // now. Both are cleared by the reset, so read them before a transition.
@@ -1014,8 +952,6 @@ namespace R5900
 {
 	namespace Dynarec
 	{
-		extern void recDoBranchImm(u32 branchTo, u32* jmpSkip, bool isLikely = false, bool swappedDelaySlot = false);
-
 		namespace OpcodeImpl
 		{
 			bool recShiftPairLead();
@@ -1048,7 +984,7 @@ alignas(16) extern GPR_reg64 g_cpuConstRegs[32];
 extern u32 g_cpuHasConstReg, g_cpuFlushedConstReg;
 
 // Move guest GPR value to an ARM64 register
-void _eeMoveGPRtoR(const vixl::aarch64::Register& to, int fromgpr, bool allow_preload = true);
+void _eeMoveGPRtoR(const vixl::aarch64::Register& to, int fromgpr);
 // Returns a register currently holding the guest GPR (pin / MODE_READ
 // allocator slot — zero insns) or materializes into `scratch` (const → imm,
 // NEON dual-residence → Fmov, else a memory load). Dirty-safe by construction:
@@ -1074,7 +1010,6 @@ vixl::aarch64::Register _eeGetGPRDestReg(int gpr, const vixl::aarch64::Register&
 void _eeStoreGPRDestReg(int gpr, const vixl::aarch64::Register& src);
 
 void _eeFlushAllDirty();
-void _eeOnWriteReg(int reg, int signext);
 
 // Totally deletes from const, NEON, and GPR entries
 // if flush is 1, also flushes to memory

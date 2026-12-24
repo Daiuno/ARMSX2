@@ -74,14 +74,25 @@ public class NativeApp {
 			biosFolder = externalFilesDir.getAbsolutePath() + java.io.File.separator + "bios";
 		}
 
-		initialize(dataPath, biosFolder, android.os.Build.VERSION.SDK_INT);
+		// A user-selected data root can be on shared storage. Keep debugger grants internal.
+		File grants = new File(context.getFilesDir(), "pine");
+		String privateDir = "";
+		if (grants.isDirectory() || grants.mkdir()) {
+			try {
+				android.system.Os.chmod(grants.getAbsolutePath(), 0700);
+				privateDir = grants.getAbsolutePath();
+			} catch (android.system.ErrnoException e) {
+				android.util.Log.w("NativeApp", "Cannot secure the PINE grant directory", e);
+			}
+		}
+		initialize(dataPath, biosFolder, privateDir, android.os.Build.VERSION.SDK_INT);
 
 		// Replay a host override that arrived via broadcast while the native
 		// library was not yet loaded.
 		com.armsx2.RetroAchievementsHostOverrideReceiver.applyPending(context);
 	}
 
-	public static native void initialize(String path, String biosFolder, int apiVer);
+	public static native void initialize(String path, String biosFolder, String privateDir, int apiVer);
 
 	// PGO instrument build only: flush collected profile counters to disk.
 	// No-op in normal builds (the native impl is empty without -fprofile-generate).
@@ -144,6 +155,15 @@ public class NativeApp {
 
 	/** fps, speed, thread usage and frame times as JSON. {"valid":false} with no VM. */
 	public static native String getPerfSnapshot();
+
+	/** The display-timing decisions of this game session as JSON, for a problem report. */
+	public static native String getPanelReport();
+
+	/** Whether the panel lock would follow with the screen at the game's own rate, so that the app asks for it. */
+	public static native boolean panelLockWantsMode();
+
+	/** The surface asked Android for this refresh rate (0 withdraws); kept in memory for reports. */
+	public static native void notePanelVote(float hz, boolean accepted);
 
 	/**
 	 * Live clock state as JSON: per-core current/rated/policy kHz and governor, GPU current and
@@ -230,8 +250,22 @@ public class NativeApp {
 	 * for that category plus the selected subset; persisted, then call
 	 * {@link #reloadPatches()} to apply. Writing the .pnach file alone is NOT
 	 * enough — a patch is inert unless its name is enabled here.
+	 * <p>
+	 * {@code disabledNames}, of allNames too, go in the "Disable" list. It holds off a patch that runs
+	 * without being enabled by name: by the widescreen or no-interlacing option, or for an arcade game.
+	 * <p>
+	 * {@code serial} and {@code crc} (hex digits) name the game, null for the running one. False, with
+	 * nothing switched on, when that does not say which game's list it is: the global list counts for
+	 * every game, so names are only ever taken out of it.
 	 */
-	public static native void setEnabledPatches(boolean cheats, String[] allNames, String[] enabledNames, String serial);
+	public static native boolean setEnabledPatches(boolean cheats, String[] allNames, String[] enabledNames, String[] disabledNames, String serial, String crc);
+	/** The names in a game's "Enable" or "Disable" list, as {@link #setEnabledPatches} stores them and the core reads them. */
+	public static native String[] getPatchNames(boolean cheats, boolean disabled, String serial, String crc);
+	/**
+	 * The pnach files compiled into the core whose names start with {@code prefix}, ignoring case:
+	 * name, text, name, text, and so on, each as the file's bytes. Needs no running game.
+	 */
+	public static native byte[][] getBundledPnachFiles(String prefix);
 	/**
 	 * One-time repair: drop the GLOBAL [Patches]/[Cheats] "Enable" lists.
 	 * <p>
@@ -462,17 +496,9 @@ public class NativeApp {
 	/** RetroAchievements logout. Idempotent. */
 	public static native void logoutAchievements();
 
-	/** Toggle RetroAchievements hardcore mode. Writes
-	 *  EmuConfig.Achievements.HardcoreMode and triggers ApplySettings —
-	 *  enabling hardcore on a running VM resets it on the next frame
-	 *  (per upstream's design). Save states / cheats / runahead are
-	 *  blocked by Achievements.cpp gates while active. */
-	public static native void setHardcoreMode(boolean enabled);
-
 	/** True iff the rcheevos hardcore flag is currently set. The Kotlin
 	 *  achievements panel polls this for the badge / button colour. */
 	public static native boolean isHardcoreMode();
-	public static native boolean isHardcorePersisted();
 
 	/** Toggle a RetroAchievements presentation option. {@code key} is one of
 	 *  "notifications", "leaderboardNotifications", "overlays", "lbOverlays",
@@ -488,13 +514,13 @@ public class NativeApp {
 	public static native void setAchievementsUnlockSound(String path);
 
 	/** Repoint the RetroAchievements client at a loopback proxy. Persists
-	 *  the [Achievements] Host setting (read by CreateClient), forces
-	 *  hardcore off while active — saving the prior choice — and rebuilds
-	 *  the client so a running session picks up the new host. */
+	 *  the [Achievements] Host setting (read by CreateClient) and rebuilds
+	 *  the client so a running session picks up the new host. The core
+	 *  keeps hardcore off while it is set. */
 	public static native void setAchievementsHostOverride(String host);
 
-	/** Drop the host override set by {@link #setAchievementsHostOverride},
-	 *  restoring the saved hardcore choice and rebuilding the client. */
+	/** Drop the host override set by {@link #setAchievementsHostOverride}
+	 *  and rebuild the client. */
 	public static native void clearAchievementsHostOverride();
 
 	/** True iff the GS is currently in a HW renderer (OGL/VK), false for
@@ -554,9 +580,10 @@ public class NativeApp {
 	public static native String getHostfsDir();
 
 	/** Copy an ISO's files into hostfs/&lt;subdir&gt;/ so a host:-loading ELF can read them.
-	 *  Android cannot mount an ISO, so the app has to do this itself. Returns the file
-	 *  count, or -1 on failure. Must not be called while a game is running. */
-	public static native int extractIsoToHostfs(String isoPath, String subdir);
+	 *  Android cannot mount an ISO, so the app has to do this itself. Returns how many files
+	 *  were written and how many could not be, or null when the disc could not be read at
+	 *  all. Must not be called while a game is running. */
+	public static native int[] extractIsoToHostfs(String isoPath, String subdir);
 
 	/** Pair a boot ELF with the disc it needs -- desktop's "Properties -> Disc Path".
 	 *  Without it VMManager boots the ELF with NoDisc and a game that reads from the disc
@@ -587,12 +614,13 @@ public class NativeApp {
 	 *  one settings file on disk for that serial (blank = the running game). */
 	public static native String[] autoTuneDescribe(String serial);
 	/** Puts back what auto-tune changed in the game's settings file and forgets what it learned
-	 *  (applied on the CPU thread when the game is running). Returns null when the game has no
-	 *  file, else {hadRecord "1"/"0"} followed by kind, section, key, value for each key the record
-	 *  named. Kind "restored": put back, the value is what the file holds again (null: the key was
-	 *  deleted). Kind "absent" or "changed": left alone because the key is not in the file or the
-	 *  file holds another value, the value is what auto-tune wrote. The app must do the same to
-	 *  its own copy of the game's settings (AutoTuneStore.applyReset). */
+	 *  (applied on the CPU thread when the game is running). Returns null when the name of the game's
+	 *  file is not known (the game does not run, has no file on disk and is no arcade game), else
+	 *  {hadRecord "1"/"0"} followed by kind, section, key, value for each key the record named. Kind
+	 *  "restored": put back, the value is what the file holds again (null: the key was deleted).
+	 *  Kind "absent" or "changed": left alone because the key is not in the file or the file holds
+	 *  another value, the value is what auto-tune wrote. The app must do the same to its own copy of
+	 *  the game's settings (AutoTuneStore.applyReset). */
 	public static native String[] autoTuneReset(String serial);
 
 	/** Called from native (the CPU thread) after auto-tune moved one setting into the game's
@@ -679,8 +707,8 @@ public class NativeApp {
 	public static volatile int sRumbleDeviceId = -1;
 	// Master enable (default on).
 	public static volatile boolean sRumbleEnabled = true;
-	// One-shot length; re-issued when the game changes intensity, cancelled on
-	// zero. Long enough to cover sustained rumble between intensity changes.
+	// One-shot length; cancelled on zero. The core sends a level again when the game
+	// changes it, and one the game holds every two seconds (RumbleRelay).
 	private static final int RUMBLE_MS = 3000;
 
 	/** Called from native (IOP thread) when PS2 pad motor intensity changes for
@@ -1144,15 +1172,15 @@ public class NativeApp {
 
 	public static native void renderPreloading(int value);
 
-	/** Flip texture dumping on/off live (PCSX2's ToggleTextureDumping hotkey).
-	 *  Returns the new state. Runtime-only; no-op (returns false) with no VM. */
+	/** Flip texture dumping on/off live, without storing it: it stays that way until the stored setting
+	 *  changes or the game ends. Returns the new state; no-op (returns false) with no VM. */
 	public static native boolean toggleTextureDumping();
 
 	/** Create a memory card in the memcards folder. type: 1=File, 2=Folder.
 	 *  fileType (File only): 1=8MB, 2=16MB, 3=32MB, 4=64MB. Returns success. */
 	public static native boolean createMemoryCard(String name, int type, int fileType);
 	public static native boolean isMemoryCard(String name);
-	/** An 8 MB file memory card as a folder card at [folder] (not there yet); false when it can't be read. */
+	/** An 8 MB file memory card as a folder card at [folder] (not there yet); false when it can't be read or converted. */
 	public static native boolean memcardFileToFolder(String file, String folder);
 	/** A folder card as an 8 MB file memory card written to [file]. */
 	public static native boolean memcardFolderToFile(String folder, String file);
@@ -1174,6 +1202,8 @@ public class NativeApp {
 	public static native void setAppBackgrounded(boolean backgrounded);
 	public static native void shutdown();
 	public static native boolean hasActiveVM();
+	/** What the VM does: an ordinal of com.armsx2.runtime.CoreState. */
+	public static native int getVMState();
 
 	// ---- Remote play (com.armsx2.remoteplay; core side in cpp/remote_play.cpp) ----
 	// The running game's frames and sound for the stream to a friend's device, pulled by the app's
@@ -1206,8 +1236,7 @@ public class NativeApp {
 	 *  Lossless.dll picked yet" are the same greyed-out row otherwise and only one
 	 *  of them is actionable. Pass the candidate DLL path; it is also what the query
 	 *  evaluates against, so the settings screen can check a pick before saving it.
-	 *  Safe to call with no game running and on any build (the Play build always
-	 *  answers NOT_COMPILED_IN). */
+	 *  Safe to call with no game running. */
 	public static native int lsfgAvailability(String dllPath);
 
 	/** Tell the native side the file behind the current path was replaced, so the next
@@ -1216,12 +1245,12 @@ public class NativeApp {
 	public static native void lsfgDllChanged();
 
 	/** Whether the Lossless.dll at the path has LSFG 4 (Lossless Scaling 3.3 or later). Reads the
-	 *  whole file: call it off the main thread, once per import. False on the Play build. */
+	 *  whole file: call it off the main thread, once per import. */
 	public static native boolean lsfgDllHasLsfg4(String dllPath);
 
 	/** Reads and translates every shader in the DLL, as the import check: the shader count in the
 	 *  low 16 bits (0 = no usable shaders), bit 16 set when LSFG 4 is included. Slow: call it off
-	 *  the main thread. 0 on the Play build. */
+	 *  the main thread. */
 	public static native int lsfgInspectDll(String dllPath);
 
 	/** The user switched frame generation back on: forget that it made this GPU fail, so the
@@ -1229,6 +1258,10 @@ public class NativeApp {
 	public static native void lsfgRetry();
 
 	public static native void flushShaderCache();
+
+	/** Deletes every renderer's compiled shaders and pipelines from the disk; the next start of a renderer makes them
+	 *  again. Only with no game running. Returns how many files went. */
+	public static native int clearShaderCache();
 
 	/**
 	 * Probe a file descriptor for PS2 BIOS metadata. Used by the setup
@@ -1304,7 +1337,10 @@ public class NativeApp {
 	// the load picker's autosave tile. That file is the newest autosave: saving shifts the older
 	// ones back a place, keeping `keep` (1-5) in all. The *At(n) calls reach the n-th newest
 	// (1 = the newest) for the picker's tiles, null / false when there is none.
+	/** False when nothing was saved: the memory card was busy (isMemcardBusy), or the save failed. */
 	public static native boolean saveAutosaveState(int keep);
+	/** Whether what is running is a GS dump and not a game. */
+	public static native boolean isReplayingDump();
 	public static native boolean loadAutosaveState();
 	public static native boolean hasAutosaveState();
 	public static native byte[] getAutosaveImage();
@@ -1312,6 +1348,8 @@ public class NativeApp {
 	public static native String getAutosavePathAt(int n);
 	public static native byte[] getAutosaveImageAt(int n);
 	public static native boolean loadAutosaveStateAt(int n);
+	/** Puts back the autosaves that a run which was cut short left under another name, for every game in `folder`. */
+	public static native void recoverAutosaves(String folder);
 	// Frames the GS has presented since it opened (host-side, not saved in the state). The
 	// auto-load-on-boot path waits until this is advancing before restoring, so the load happens
 	// once the renderer is actually presenting — otherwise the restored frame never reaches the
@@ -1323,12 +1361,22 @@ public class NativeApp {
 	// the two are kept as separate programs talking over IPC rather than one linked binary.
 	// Re-declaring those natives here would not link: emucore does not contain them.
 
+	/** Called from native (the CPU thread) when the disc in the drive starts its own program: at a boot,
+	 *  or some time after Swap Disc. */
+	public static void onDiscProgramStarted(String serial) {
+		MainActivityRuntime.onDiscProgramStarted(serial);
+	}
+
 	public static void vmSetPaused(boolean paused) {
 		new Handler(Looper.getMainLooper()).post(() -> {
 			// Pause/resume callbacks can arrive after the user has already
 			// requested Close Game / Reset. Do not let a stale resume flip the
 			// Compose state back to RUNNING while the native VM is unwinding.
 			if (MainActivityRuntime.isVmStopInProgress())
+				return;
+			// Held for an autosave, or going on after it. If the game is still held then for another
+			// reason, startAutosaveIntervalJob says so.
+			if (MainActivityRuntime.isAutosaveHoldingGame())
 				return;
 			if (!paused && MainActivityRuntime.eState.getValue() == EmuState.STOPPED)
 				return;

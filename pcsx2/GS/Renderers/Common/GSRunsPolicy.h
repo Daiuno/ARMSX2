@@ -42,7 +42,7 @@ namespace GSRunsPolicy
 	enum class Refusal : u8
 	{
 		None,
-		Road,  ///< the draw needs something besides one plain draw: a barrier, a second pass, DATE, colour clip, a copy
+		Road,  ///< no colour target
 		Topo,  ///< not an indexed triangle list in ST coordinates
 		PS,    ///< a pixel-shader state outside the run program's set
 		Blend, ///< a blend that none of the ways reproduces
@@ -261,7 +261,6 @@ namespace GSRunsPolicy
 	}
 	/// Built once, at namespace scope, so a draw's check reads two words with no initialisation guard.
 	inline const GSHWDrawConfig::PSSelector ALLOWED_PS = MakeAllowedPS();
-	inline const GSHWDrawConfig::PSSelector& AllowedPS() { return ALLOWED_PS; }
 
 	/// The cheapest refusal, taken first: a pixel-shader bit outside the run program's set. Most refused draws of a
 	/// title that forms no runs stop here, so the machine costs such a title two masks a draw.
@@ -335,18 +334,26 @@ namespace GSRunsPolicy
 	/// Whether the way's row carries Af.
 	constexpr bool WayReadsAf(u32 way) { return way == 1 || way == 5 || way == 7; }
 
-	/// Whether the draw can join a run, and if so its row's flags and its way. colclip_live: a colour-clip target is in
-	/// progress on the device (the draw then renders to it, not to its target).
-	inline Draw Classify(const GSHWDrawConfig& config, const TextureFacts& tex, bool colclip_live)
+	/// Whether the draw needs something besides one plain draw: a barrier, a second pass, DATE, colour clip, a copy of a
+	/// target, a read of a target in the pass, rasterization order, an image store.
+	__forceinline_odr bool NeedsMoreThanADraw(const GSHWDrawConfig& config)
+	{
+		return config.stencil_counter.enable || config.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off ||
+		       config.date_copy != GSAlphaBitLogicOp::NoDateCopy || config.require_one_barrier ||
+		       config.require_full_barrier || config.blend_multi_pass.enable || config.alpha_second_pass.enable ||
+		       config.colormask.logic_op != GSAlphaBitLogicOp::Off || config.ps.HasColorROV() || config.ps.HasDepthROV() ||
+		       config.ps.colclip_hw || config.colclip_native_scale > 1.0f ||
+		       config.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE || config.road.clone_rt || config.road.rt_loop ||
+		       config.road.depth_loop || config.road.depth_read || config.raster_order;
+	}
+
+	/// Whether a plain draw (NeedsMoreThanADraw is false, and no colour-clip target is in progress on the device) can join
+	/// a run, and if so its row's flags and its way.
+	inline Draw Classify(const GSHWDrawConfig& config, const TextureFacts& tex)
 	{
 		Draw d;
 		const GSHWDrawConfig::PSSelector& ps = config.ps;
-		if (config.stencil_counter.enable || config.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off ||
-			config.require_one_barrier || config.require_full_barrier || config.blend_multi_pass.enable ||
-			config.alpha_second_pass.enable || config.colormask.logic_op != GSAlphaBitLogicOp::Off || ps.colclip_hw || colclip_live ||
-			config.road.clone_rt || config.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE || config.line_expand || ps.HasColorROV() ||
-			ps.HasDepthROV() || config.road.rt_loop || config.road.depth_loop || config.road.depth_read || config.raster_order ||
-			config.date_copy != GSAlphaBitLogicOp::NoDateCopy || config.colclip_native_scale > 1.0f || !config.rt)
+		if (!config.rt)
 		{
 			d.why = Refusal::Road;
 			return d;
@@ -354,15 +361,12 @@ namespace GSRunsPolicy
 		// Triangles, or sprites the classic path expands in its vertex program (the emitter expands them on the CPU).
 		const bool triangles = config.vs.expand == GSHWDrawConfig::VSExpand::None && config.indices_per_prim == 3;
 		const bool sprites = config.vs.expand == GSHWDrawConfig::VSExpand::Sprite && config.indices_per_prim == 6;
-		if (config.topology != GSHWDrawConfig::Topology::Triangle || !(triangles || sprites) || config.vs.point_size || config.vs.fst ||
-			config.vs.sprite_edge_clamp)
+		if (config.topology != GSHWDrawConfig::Topology::Triangle || !(triangles || sprites) || OutsideVS(config.vs))
 		{
 			d.why = Refusal::Topo;
 			return d;
 		}
-		const GSHWDrawConfig::PSSelector& allowed = AllowedPS();
-		if ((ps.key_lo & ~allowed.key_lo) != 0 || (ps.key_hi & ~allowed.key_hi) != 0 || ps.wms > 1 || ps.wmt > 1 ||
-			static_cast<u32>(ps.atst) > 4 || config.pal)
+		if (OutsidePS(ps) || ps.wms > 1 || ps.wmt > 1 || static_cast<u32>(ps.atst) > 4 || config.pal)
 		{
 			d.why = Refusal::PS;
 			return d;
@@ -399,24 +403,6 @@ namespace GSRunsPolicy
 		return d;
 	}
 
-	/// The rows a group must reach before it pays for itself (B): the fixed overhead of one run-program group over what
-	/// each row in it saves, on the CPU thread that binds (its texture set, binds, and the classic path binding all of
-	/// its state again afterwards) and on the GPU (the run program's own cost, which is per group), each priced apart:
-	/// B = max(ceil(cpu_group_ns / cpu_saved_row_ns), ceil(gpu_group_ns / gpu_saved_row_ns)). A saving that is not
-	/// positive while there is an overhead forbids groups (NEVER). A price of zero is not measured and takes no part.
-	constexpr u32 NEVER = 0xFFFFFFFFu;
-	inline u32 BreakEven(float cpu_group_ns, float cpu_saved_row_ns, float gpu_group_ns, float gpu_saved_row_ns)
-	{
-		const auto rows = [](float group, float saved) -> u32 {
-			if (group <= 0.0f)
-				return 1;
-			if (saved <= 0.0f)
-				return NEVER;
-			return std::max(1u, static_cast<u32>(std::ceil(group / saved)));
-		};
-		return std::max(rows(cpu_group_ns, cpu_saved_row_ns), rows(gpu_group_ns, gpu_saved_row_ns));
-	}
-
 	/// The key of a row's streak class (Streaks): a hash of the fixed state one group holds one value of. vs_fixed: the
 	/// vertex selector without the bits a group's rows may differ in. rt_size, ds_size: the targets' sizes, which stand
 	/// for the targets: their host addresses differ from one run to the next, and the class decides which rows open
@@ -445,8 +431,9 @@ namespace GSRunsPolicy
 		return h;
 	}
 
-	/// The break-even length B in rows (see Streaks), one value for every device class until each class's CPU overhead
-	/// is measured.
+	/// The break-even length B (see Streaks): the rows a run-program group must reach before what they save pays for
+	/// what the group costs once, on the CPU thread that binds and on the GPU. One value for every device class until
+	/// each class's CPU overhead is measured.
 	constexpr u32 INTERIM_OPENING_ROWS = 4;
 
 	/// Per side of the emitter (bases, held twins), the streak of consecutive rows of one fixed-state class that could

@@ -5,6 +5,11 @@
 #include <deque>
 #include <vector>
 #include "Gif.h"
+#include "DebugTools/PinePacket.h"
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+#include "DebugTools/Debug.h"
+#include "DebugTools/PineTrace.h"
+#endif
 #include "Vif.h"
 #include "GS.h"
 #include "GS/GSRegs.h"
@@ -356,6 +361,8 @@ struct Gif_Path
 		curSize -= offset;
 		if (offset != 0)
 		{
+			if (PinePacket::Active()) [[unlikely]]
+				PinePacket::Move(idx, offset, curSize);
 			if (curSize > offset)
 				memmove(buffer, &buffer[offset], curSize);
 			else
@@ -365,7 +372,7 @@ struct Gif_Path
 		gsPack.offset = 0;
 	}
 
-	void CopyGSPacketData(u8* pMem, u32 size, bool aligned = false)
+	void CopyGSPacketData(u8* pMem, u32 size)
 	{
 #ifdef PCSX2_RECOMPILER_TESTS
 		if (gif_test_hooks::g_path1_sink && idx == GIF_PATH_1)
@@ -392,8 +399,18 @@ struct Gif_Path
 		// `size` more bytes before the limit.
 		const s32 start = curOffset - gsPack.size - gsPack.readAmount;
 		mtgsReadWait(std::max(start, (s32)buffLimit + start - (s32)curSize - (s32)size - 1));
+		if (PinePacket::Active()) [[unlikely]]
+			PinePacket::Copy(idx, curSize, pMem, size);
 		memcpy(&buffer[curSize], pMem, size);
 		curSize += size;
+	}
+
+	void TraceAcceptedTag() const
+	{
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+		PineTrace::Probe(TraceLogging.EE.GIFtag, "path=%u format=%u loops=%u regs=%u eop=%u",
+			idx + 1, gifTag.tag.FLG, gifTag.tag.NLOOP, gifTag.nRegs, gifTag.tag.EOP);
+#endif
 	}
 
 	// If completed a GS packet (with EOP) then set done to true
@@ -437,6 +454,7 @@ struct Gif_Path
 					return gsPack;
 				}
 
+				TraceAcceptedTag();
 				incTag(curOffset, gsPack.size, 16); // Tag Size
 				gsPack.cycles += 2 + gifTag.cycles; // Tag + Len ee-cycles
 			}
@@ -519,6 +537,7 @@ struct Gif_Path
 
 			if (!gifTag.hasAD && curOffset + 16 + gifTag.len > curSize)
 				break;
+			TraceAcceptedTag();
 			incTag(curOffset, gsPack.size, 16); // Tag Size
 
 			if (gifTag.hasAD)
@@ -694,7 +713,7 @@ struct Gif_Unit
 	// Specify the transfer type you are initiating
 	// The return value is the amount of data (in bytes) that was processed
 	// If transfer cannot take place at this moment the return value is 0
-	u32 TransferGSPacketData(GIF_TRANSFER_TYPE tranType, u8* pMem, u32 size, bool aligned = false)
+	u32 TransferGSPacketData(GIF_TRANSFER_TYPE tranType, u8* pMem, u32 size)
 	{
 #ifdef PCSX2_RECOMPILER_TESTS
 		if (gif_test_hooks::g_path1_sink && tranType == GIF_TRANS_XGKICK)
@@ -722,7 +741,7 @@ struct Gif_Unit
 			Gif_Path& path1 = gifPath[GIF_PATH_1];
 			if (tranType == GIF_TRANS_XGKICK)
 			{ // This is on the MTVU thread
-				path1.CopyGSPacketData(pMem, size, aligned);
+				path1.CopyGSPacketData(pMem, size);
 				path1.ExecuteGSPacketMTVU();
 				return size;
 			}
@@ -787,7 +806,7 @@ struct Gif_Unit
 			} // DirectHL Stall
 		}
 
-		gifPath[tranType & 3].CopyGSPacketData(pMem, size, aligned);
+		gifPath[tranType & 3].CopyGSPacketData(pMem, size);
 		size -= Execute(tranType == GIF_TRANS_DMA, false);
 		return size;
 	}

@@ -55,7 +55,8 @@ public:
 
 	/// Loads the GLSL compiler and runs it once on a trivial shader of each stage, so the first real
 	/// compile does not pay for its setup. Any thread; for the compile queue when the device opens.
-	static void WarmShaderCompiler();
+	/// Returns false if the compiler could not be loaded.
+	static bool WarmShaderCompiler();
 
 	/// What the driver's pipeline blob depends on: the driver, never the app's build.
 	static GSCacheFile::Stamp MakePipelineCacheStamp(
@@ -80,8 +81,10 @@ private:
 	bool CreateNewPipelineCache();
 	bool ReadExistingPipelineCache();
 	void ClosePipelineCache();
-	/// The writer's part: serialises the pipeline cache and writes it, when it changed, at most once a
-	/// minute unless `asked`. Writer thread.
+	/// The writer's part: serialises the pipeline cache and writes it, when it changed. Unless `asked`,
+	/// a call returns without writing, for a later call to do it, in the first 15 seconds after a write,
+	/// and in the first 60 while new pipelines keep coming. The first write is not held back. Writer
+	/// thread.
 	void WritePipelineCache(GSCacheFile::Clock::time_point deadline, bool asked);
 
 	std::optional<SPIRVCodeVector> GetShaderSPV(u32 type, std::string_view shader_code);

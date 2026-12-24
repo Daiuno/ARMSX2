@@ -41,6 +41,9 @@ static bool s_output_muted = false;
 static bool s_swap_channels = false;
 
 static std::unique_ptr<AudioStream> s_output_stream;
+// The host's refresh against the game's own rate while the limiter is synced to it, else 1.0. Taken from the CPU
+// thread's state while it holds the IOP, when the stream is made and when the target speed changes.
+static float s_host_rate = 1.0f;
 static std::array<float, AudioStream::CHUNK_SIZE * 2> s_current_chunk;
 static u32 s_current_chunk_pos;
 static u32 s_standard_volume = 0;
@@ -153,6 +156,7 @@ void SPU2::CreateOutputStream()
 	}
 
 	SPU2::UpdateOutputVolume();
+	s_host_rate = VMManager::IsTargetSpeedAdjustedToHost() ? VMManager::GetTargetSpeed() : 1.0f;
 	s_output_stream->SetNominalRate(GetNominalRate());
 	s_output_stream->SetPaused(OutputShouldPause(VMManager::GetState() == VMState::Paused));
 }
@@ -170,12 +174,17 @@ u32 SPU2::GetOutputVolume()
 	return s_output_stream ? s_output_stream->GetOutputVolume() : 0;
 }
 
+static bool StandardVolumeNow()
+{
+	return SPU2::UsesStandardVolume(VMManager::GetLimiterMode(), VMManager::GetTargetSpeed());
+}
+
 void SPU2::SetOutputVolume(u32 volume)
 {
 	// The Android JNI setters call this from their own thread with no hold. That race is accepted;
 	// this assert reports it in a Devel build running Lockstep.
 	IOP_SIDE_ASSERT();
-	if (VMManager::GetTargetSpeed() == 1.0f)
+	if (StandardVolumeNow())
 		s_standard_volume = volume;
 	else
 		s_fast_forward_volume = volume;
@@ -186,8 +195,9 @@ void SPU2::SetOutputVolume(u32 volume)
 
 float SPU2::GetNominalRate()
 {
-	// Adjust nominal rate when syncing to host.
-	return VMManager::IsTargetSpeedAdjustedToHost() ? VMManager::GetTargetSpeed() : 1.0f;
+	// Adjust nominal rate when syncing to host, or while the panel lock runs the game at the panel's rate (the two
+	// never meet). The IOP side calls this once a chunk: the lock's rate is an atomic.
+	return s_host_rate * VMManager::GetFollowedRate();
 }
 
 bool SPU2::SetOutputMuted(const bool muted)
@@ -227,7 +237,7 @@ bool SPU2::IsSwapChannels()
 void SPU2::UpdateOutputVolume()
 {
 	s_output_stream->SetOutputVolume(s_output_muted ?
-										 0 : (VMManager::GetTargetSpeed() == 1.0f ?
+										 0 : (StandardVolumeNow() ?
 										 	s_standard_volume : s_fast_forward_volume));
 }
 
@@ -235,7 +245,7 @@ void SPU2::SaveOutputVolume()
 {
 	if (!s_output_muted)
 	{
-		if (VMManager::GetTargetSpeed() == 1.0f)
+		if (StandardVolumeNow())
 			s_standard_volume = GetOutputVolume();
 		else
 			s_fast_forward_volume = GetOutputVolume();
@@ -317,11 +327,13 @@ void SPU2::InternalReset(bool psxmode)
 		memset(_spu2mem, 0, 0x200000);
 		memset(_spu2mem + 0x2800, 7, 0x10); // from BIOS reversal. Locks the voices so they don't run free.
 		memset(_spu2mem + 0xe870, 7, 0x10); // Loop which gets left over by the BIOS, Megaman X7 relies on it being there.
+		memset(pcm_cache_data, 0, sizeof(pcm_cache_data)); // Samples decoded from what the memory held before.
 
 		memset(DCFilterIn, 0, sizeof(DCFilterIn));
 		memset(DCFilterOut, 0, sizeof(DCFilterOut));
 
 		Spdif.Info = 0; // Reset IRQ Status if it got set in a previously run game
+		ClearIrqCallDMA();
 
 		Cores[0].Init(0);
 		Cores[1].Init(1);
@@ -332,6 +344,13 @@ void SPU2::Reset(bool psxmode)
 {
 	InternalReset(psxmode);
 	UpdateSampleRate();
+}
+
+void SPU2::OnVolumeSlotChanged()
+{
+	IOP_SIDE_ASSERT();
+	if (s_output_stream)
+		UpdateOutputVolume();
 }
 
 void SPU2::OnTargetSpeedChanged()
@@ -346,6 +365,7 @@ void SPU2::OnTargetSpeedChanged()
 		s_current_chunk_pos = 0;
 	}
 
+	s_host_rate = VMManager::IsTargetSpeedAdjustedToHost() ? VMManager::GetTargetSpeed() : 1.0f;
 	s_output_stream->SetNominalRate(GetNominalRate());
 
 	// SetOutputVolume already remembers each volume. A change between two fast
@@ -611,6 +631,9 @@ __forceinline void spu2Output(StereoOut32 out)
 			GSRemotePlay::PushAudio(s_current_chunk.data(), AudioStream::CHUNK_SIZE);
 		}
 
+		// The panel lock publishes its rate from the CPU thread; the stream takes it here, on its producer's side.
+		if (const float rate = SPU2::GetNominalRate(); rate != s_output_stream->GetNominalTempo())
+			s_output_stream->SetNominalRate(rate);
 		s_output_stream->WriteChunk(s_current_chunk.data());
 	}
 }

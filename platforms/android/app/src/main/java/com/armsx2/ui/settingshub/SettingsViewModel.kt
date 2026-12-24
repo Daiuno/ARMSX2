@@ -14,6 +14,7 @@ import com.armsx2.ui.InGameOverlay
 data class SettingsUiState(
     val category: SettingsCategory = SettingsCategory.General,
     val game: GameInfo? = null,
+    val serial: String? = game?.settingsKey,
 )
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
@@ -22,35 +23,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     val settings get() = InGameOverlay.settingsState
 
-    fun load(category: SettingsCategory, game: GameInfo?) {
-        val serial = game?.settingsKey
+    fun load(category: SettingsCategory, game: GameInfo?, serial: String? = game?.settingsKey) {
         InGameOverlay.currentSerial.value = serial
         InGameOverlay.settingsScope.value = if (serial == null) SettingsScope.Global else SettingsScope.Game
         settings.value = if (serial == null) ConfigStore.loadGlobal() else ConfigStore.resolveForDisplay(serial)
-        // General is the generic "open settings" entry every menu uses, so reopen on the category
-        // last shown instead (#729): changing a setting, trying it in the game and coming back
-        // used to land on General every time. A caller that asks for a specific category (the
-        // in-game Skins shortcut) still gets it. Info exists only for a game, so without one a
-        // remembered Info gives way to General.
-        val remembered = lastCategory
-            ?.takeIf { category == SettingsCategory.General && (game != null || it != SettingsCategory.Info) }
-        val start = remembered ?: category
-        val shown = if (game != null && start == SettingsCategory.General) SettingsCategory.Performance else start
-        lastCategory = shown
-        uiState.value = SettingsUiState(category = shown, game = game)
+        val shown = if (serial != null && category == SettingsCategory.General) SettingsCategory.Performance else category
+        uiState.value = SettingsUiState(category = shown, game = game, serial = serial)
     }
 
     fun selectCategory(category: SettingsCategory) {
-        // Nav tick when flipping to a different settings tab (controller bumpers, tap, or search jump).
         if (category != uiState.value.category) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
         uiState.value = uiState.value.copy(category = category)
-        lastCategory = category
-    }
-
-    private companion object {
-        /** The category last shown, for the life of the process. Not in the view-model's own state:
-         *  the library's settings route gets a fresh view-model on every visit. */
-        var lastCategory: SettingsCategory? = null
     }
 
     /**
@@ -67,7 +50,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         // General -> Performance under a game scope, so reading it here would reset the wrong
         // (or no) tab.
         if (!categoryHasResettableSettings(category)) return
-        val serial = uiState.value.game?.settingsKey
+        val serial = uiState.value.serial
+        val expectedScope = if (serial == null) SettingsScope.Global else SettingsScope.Game
+        if (InGameOverlay.currentSerial.value != serial || InGameOverlay.settingsScope.value != expectedScope) return
         var pacingOnly = false
         if (serial != null) {
             // Per-game: drop just this tab's override keys, so those settings fall back to
@@ -78,36 +63,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 if (pruned == null) ConfigStore.clearOverrides(serial)
                 else ConfigStore.saveOverrides(serial, pruned)
             }
-            settings.value = ConfigStore.resolveForDisplay(serial)
         } else {
-            settings.value = settings.value.resetCategory(category)
-            ConfigStore.saveGlobal(settings.value)
+            ConfigStore.saveGlobal(ConfigStore.loadGlobal().resetCategory(category))
         }
-        // Push the reset into the emulator's native config + per-game INI. Pruning the override
-        // JSON above only updates the on-screen values and the store; the native per-game INI
-        // (gamesettings/<serial>_<CRC>.ini) still holds the pruned keys, and VMManager reloads the
-        // game layer from it on every commit/boot so the stale keys keep winning — which is why
-        // Reset "did nothing". Rewriting that INI clears the tab's keys while preserving the
-        // [Patches]/[Cheats] enable lists.
+        // The game's file (gamesettings/<serial>_<CRC>.ini) still holds the pruned keys, and the core
+        // reads it on every commit and boot, so it has to be written again too.
+        InGameOverlay.applyStored(serial, pacingOnly)
         val running = MainActivityRuntime.nativeReady.value &&
             MainActivityRuntime.eState.value != EmuState.STOPPED
-        val gameSerial = serial?.takeIf { it.isNotBlank() }
-        runCatching {
-            when {
-                gameSerial != null && running ->
-                    ConfigStore.resolveForGame(gameSerial).applyToRunningGame(gameSerial, pacingOnly)
-                // From the library (no VM): the INI can't be reached through a running game, so
-                // rewrite it by serial. A no-op when the game never wrote one — then the pruned
-                // JSON alone already resolves to global at the next boot.
-                gameSerial != null -> ConfigStore.resolveForGame(gameSerial)
-                    .writeGameSettingsIni(ConfigStore.loadGlobal(), gameSerial)
-                // Global scope with a game live: re-apply the reset globals to the base layer.
-                running -> settings.value.applyTo()
-            }
-        }
-        if (running && !pacingOnly && category == SettingsCategory.Performance) {
-            InGameOverlay.refreshFrameLimit()
-            MainActivityRuntime.surface.value?.applyOutputScale()
+        if (running && !pacingOnly) {
+            if (category == SettingsCategory.Performance) InGameOverlay.refreshFrameLimit()
+            if (category == SettingsCategory.Graphics) MainActivityRuntime.surface.value?.applyOutputScale()
         }
     }
 }

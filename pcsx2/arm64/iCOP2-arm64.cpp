@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // ARM64 native COP2 (VU0 macro mode) codegen using NEON.
-// Memory-based: loads VF regs from VU0.VF[], computes with NEON, stores back.
-// MAC/status flags are updated via C helper calls for correctness.
-// No VU register allocator — each instruction is self-contained.
+// VF registers and ACC stay in q16-q20 across consecutive macro ops (the
+// residency cache below) and are written back to VU0 at its seams. A run of
+// FMACs gathers MAC and STATUS in q21/q22 and writes them once, inline
+// (cop2FlagRunClose).
 
 #include "arm64/iR5900-arm64.h"
 #include "arm64/VuFmacFlags-arm64.h"
@@ -1034,12 +1035,10 @@ static void cop2EmitDenormalizeStatusFlag()
 // ZS/SS from denorm bits 0-7, and the whole D/I/O/U block (norm bits 2-5
 // current + 8-11 sticky) rides denorm bits 16+ shifted down by 14.
 //
-// Interp-divergence note: denorm bits 18-19 (current I/D) survive the FMAC
-// clear, so a DIV-unit result stays visible in the CURRENT field across later
-// FMACs — matching x86, diverging from the interpreter's SYNCMSFLAGS (which
-// preserves only 0xFC0, clearing current D/I/O/U on every macro FMAC). x86 JIT
-// is the flag oracle per the standing rule; pinned by
-// EeVu0Cop2MacroLazyStatus.DivCurrentDIBitsSurviveFmac.
+// Current D/I (denorm bits 18-19) belong to the divide unit and current
+// Z/S/U/O to the FMACs, as on the console: a divide's result stays in the
+// current field across later FMACs, here and in the interpreter's SYNCMSFLAGS.
+// Pinned by EeVu0Cop2MacroLazyStatus.DivCurrentDIBitsSurviveFmac.
 static void cop2EmitNormalizeStatusFlag()
 {
 	// Load denormalized flag — unless the RMW just stored it and the value
@@ -1351,10 +1350,10 @@ extern void _vu0WaitMicro();
 // Pinned by EeVu0SyncThin.* and EeVu0WaitRelease.*.
 
 // SL-2: seam preparation for the conditional VU0 sync below — the retain
-// variant of iFlushCall(FLUSH_FREE_XMM | FLUSH_FREE_VU0) these sites used to
-// pay. The C call sits behind the runtime VPU_STAT check (VU0 idle in the
-// steady state), so evicting the whole caller-saved allocator on the
-// UNCONDITIONAL path threw away residency the common path never had to lose:
+// variant of iFlushCall(FLUSH_FREE_XMM). The C call sits behind the runtime
+// VPU_STAT check (VU0 idle in the steady state), so evicting the whole
+// caller-saved allocator on the UNCONDITIONAL path would throw away residency
+// the common path never has to lose:
 //
 //  - GPR/FPRC entries (incl. the loop-resident pins and block-resident
 //    FCR31): KEPT mapped with NO writeback (S4-2). The shared sync stub
@@ -1364,8 +1363,6 @@ extern void _vu0WaitMicro();
 //    (vu0SyncThin/_vu0FinishMicro/_vu0WaitMicro →
 //    CpuVU0->Execute) have no path that reads OR writes EE GPRs or fprc —
 //    stale canonical memory during the call is unobservable.
-//  - VIREG entries are freed WITH writeback: VU0 execution writes VU0.VI, so
-//    a retained VI mirror would go stale across the call.
 //  - TEMP / PCWRITEBACK entries are freed (transient, no reloadable home).
 //  - NEON: same free policy as FLUSH_FREE_XMM — 128-bit classes can't ride a
 //    C call and the macro body that follows wants the file to itself. The VF
@@ -1387,7 +1384,7 @@ static void cop2FlushForConditionalSync()
 			continue;
 		if (arm64gprs[i].type == ARM64TYPE_GPR || arm64gprs[i].type == ARM64TYPE_FPRC)
 			continue; // retained — the sync stub raw-preserves the pool regs
-		_freeArm64GPR(i); // VIREG (writeback) / TEMP / PCWRITEBACK
+		_freeArm64GPR(i); // TEMP / PCWRITEBACK
 	}
 }
 
@@ -1609,8 +1606,8 @@ void cop2EmitConditionalSync(bool interlock, void (*finishFunc)())
 		// Interlock requires sync — check if analysis says VU0 could be running
 		if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
 		{
-			// SL-2 retain seam (was iFlushCall(FLUSH_FREE_XMM|FLUSH_FREE_VU0)):
-			// keep GPR/FPRC mapped, free NEON/VI/temps — see the helper.
+			// SL-2 retain seam: keep GPR/FPRC mapped, free NEON/temps — see
+			// the helper.
 			cop2FlushForConditionalSync();
 
 			// Apply block cycles to RECCYCLE (the pinned cycle delta).
@@ -2220,7 +2217,8 @@ COP2_BC_OP(SUBy, cop2EmitSub, 1, false)
 COP2_BC_OP(SUBz, cop2EmitSub, 2, false)
 COP2_BC_OP(SUBw, cop2EmitSub, 3, false)
 
-// MULx/y/z/w — pre-clamp Fs (and Ft on full mask) per mVU_MULx cFs/cFt spec
+// MULx/y/z/w — both operands bounded at every dest mask. mVU_MULx's row bounds
+// Ft on a full mask only.
 COP2_BC_OP(MULx, cop2EmitMul, 0, true)
 COP2_BC_OP(MULy, cop2EmitMul, 1, true)
 COP2_BC_OP(MULz, cop2EmitMul, 2, true)
@@ -2399,11 +2397,12 @@ void recCOP2_VMSUB()
 
 // MADD/MSUB broadcast variants: separate FMUL + FADD/FSUB.
 //
-// MADDx/y/z/w pre-clamp Fs before the multiply (clampFs=true): mVU_MADDx passes
-// cFs, and the interpreter routes Fs through vuDouble, so an Inf/NaN Fs against
-// a zero broadcast Ft must become FLT_MAX*0 = 0 rather than Inf*0 = NaN folded
-// to +/-FLT_MAX by the result clamp. MSUBx/y/z/w use mVU_FMACd (clampType=0,
-// no cFs) — that Fs divergence is shared/by-design, so MSUB keeps clampFs=false.
+// MADDx/y/z/w pre-clamp Fs before the multiply (clampFs=true, mVU_MADDx's cFs).
+// An exponent-255 Fs is a number to the VU, and zero times it is zero; to the
+// host it is an Inf or a NaN, and against a zero Ft it gives a NaN that the
+// result clamp turns into FLT_MAX. MSUBx/y/z/w leave Fs as it is
+// (clampFs=false), as mVU_MSUBx/y/z/w do, and differ from the VU there below
+// vuClampMode 2.
 // MADDw's set is cACC|cFt|cFs when isCOP2; the extra two ride the scratch pair.
 #define COP2_MADD_BC(name, emitOp, bc, clampFs, clampFtAcc) \
 	void recCOP2_V##name() \
@@ -2610,11 +2609,9 @@ COP2_ACCUM_BC(SUBAy, cop2EmitSub, 1, false)
 COP2_ACCUM_BC(SUBAz, cop2EmitSub, 2, false)
 COP2_ACCUM_BC(SUBAw, cop2EmitSub, 3, false)
 
-// MULAx/y/z/w — pre-clamp Fs (and Ft on full mask) before the multiply per
-// mVU_MULAx: `(_XYZW_PS)?(cFs|cFt):cFs` (TOTA, DoM). cFs catches an Inf/NaN
-// Fs against a zero broadcast (Inf*0 = NaN -> result-clamped ±FLT_MAX instead
-// of the interpreter's vuDouble(Fs)-clamped 0). MULAw uses the same path to
-// ensure the always-on cFs is applied.
+// MULAx/y/z/w — both operands bounded at every dest mask, as for MULx.
+// microVU's rows bound less: mVU_MULAx/y/z Fs only, mVU_MULAw Ft too on a full
+// mask.
 COP2_ACCUM_BC(MULAx, cop2EmitMul, 0, true)
 COP2_ACCUM_BC(MULAy, cop2EmitMul, 1, true)
 COP2_ACCUM_BC(MULAz, cop2EmitMul, 2, true)
@@ -2945,11 +2942,9 @@ void recCOP2_VFTOI15()
 // results (VU0.statusflag bits 4-5) into the status chain.
 //
 // The D/I update goes through the DENORMALIZED scratch: denormalize VI,
-// RMW, normalize, every time. Denorm-space RMW mirrors x86 mVU_DIV's cop2 path (microVU_Lower.inl:
-// gprF &= ~0xc0000 clears CURRENT I/D only; gprF |= divFlag, where
-// divI/divD = 0x1040000/0x2080000 set current+sticky together). Sticky D/I
-// therefore ACCUMULATE across divides — x86 shape, diverging from interp's
-// SYNCFDIV (0x3CF preserve rebuilds sticky from current alone); pinned by
+// RMW, normalize, every time. It clears current I/D only and sets current and
+// sticky together, so a clean divide clears the current pair and the stickies
+// only grow, as on the console and in the interpreter's SYNCFDIV. Pinned by
 // EeVu0Cop2MacroLazyStatus.DivStickyAccumulatesAcrossDivs.
 static void cop2EmitSyncFDiv()
 {

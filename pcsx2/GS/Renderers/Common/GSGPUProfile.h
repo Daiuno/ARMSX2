@@ -224,6 +224,8 @@ struct MobileDriverContext
 	/// VkPhysicalDevicePushDescriptorPropertiesKHR::maxPushDescriptors, or 0 when
 	/// VK_KHR_push_descriptor is not enabled on the device. Vulkan only.
 	u32 max_push_descriptors = 0;
+	/// VK_EXT_host_query_reset with its feature: a query can be reset from the CPU. Vulkan only.
+	bool host_query_reset = false;
 	std::string_view driver_name;
 	std::string_view driver_info;
 	std::string_view api_version_string;
@@ -278,13 +280,14 @@ struct MobileDriverProfile
 	/// our barriers give the ordering. Weaker than orders_declared_feedback_loop, which lets the
 	/// barriers go and wins if both are set.
 	///
-	/// True for Turnip on Adreno 730 and up, on the 722 and on every 8xx part. On the 7xx parts the copy
-	/// road renders wrong; on the 830, the one 8xx part run, it draws the same pixels with several times
-	/// the passes and copies. The barrier-less declared road races on a7xx under stock Turnip, which
-	/// never emits the ordering state there; a generation-2 build does, and on the 730 and up
-	/// orders_declared_feedback_loop is set as well and wins. On the 722 it is not set: without our
-	/// barriers that part renders a different picture on each run, so it keeps them. On an 8xx part this
-	/// is set and orders_declared_feedback_loop never is: no build carries the ordering fix for 8xx.
+	/// True for Turnip on Adreno 730 and up, on the 725 and 722 and on every 8xx part. On the 7xx parts
+	/// the copy road renders wrong; on the 830, the one 8xx part run, it draws the same pixels with
+	/// several times the passes and copies. The barrier-less declared road races on a7xx under stock
+	/// Turnip, which never emits the ordering state there; a generation-2 build does, and on the 730 and
+	/// up and the 725 orders_declared_feedback_loop is set as well and wins. On the 722 it is not set:
+	/// without our barriers that part renders a different picture on each run, so it keeps them. On an
+	/// 8xx part this is set and orders_declared_feedback_loop never is: no build carries the ordering fix
+	/// for 8xx.
 	bool prefers_declared_loop_with_barriers = false;
 
 	/// Only the destination-alpha draws that the stencil-one mode would otherwise serve with a stencil
@@ -358,7 +361,9 @@ constexpr u32 VULKAN_PUSH_DESCRIPTORS_REQUIRED = 7;
 /// Mali on every driver but malisx2 and PanVK, where the database names Arm's.
 struct VulkanDeviceRules
 {
-	/// Mali-G615: timestamp queries never resolve, so GPU timing is off.
+	/// Mali-G615: GPU timing is off. Timestamp queries were seen never to resolve on Arm's driver. malisx2 answers them,
+	/// but without host query reset (before 0.6.0) each command buffer would begin with a reset that holds its vertex
+	/// work back until the pixels of the submit before it are finished.
 	bool broken_timestamp_queries = false;
 	/// The attachment-feedback-loop layout is not used, so the in-pass self-read is spelled as a
 	/// subpass input attachment instead.
@@ -370,6 +375,7 @@ struct VulkanDeviceRules
 	///     barrier samples the attachment through the texture unit, which on a tiler means storing
 	///     the tile first; measured ~0.1 ms per barrier on a Pixel 11 Pro (CXTP-48-1536), ~3500 per
 	///     frame in NFS Underground at Full blending. subpassLoad keeps the read in the tile.
+	///   - Mesa's V3DV from 26.3.0, which ends the tile job on every feedback barrier.
 	bool avoid_feedback_loop_layout = false;
 	/// Arm's Mali driver crashes inside vkCmdPushDescriptorSetKHR. Adreno is trusted with push descriptors on the
 	/// Qualcomm driver and Turnip only. malisx2 is exempt when it advertises the extension with
@@ -404,6 +410,8 @@ struct VulkanDeviceRules
 	/// mIsColorFramebufferFetchCoherent). Puts the device on the in-tile fetch road with no per-draw
 	/// barriers. Needs the input-attachment spelling, so it applies only with
 	/// avoid_feedback_loop_layout. Fixes tab -> Disable Framebuffer Fetch returns to the barrier road.
+	/// Also Mesa's V3DV from 26.3.0, for colour only: the tile buffer is read under the scoreboard lock,
+	/// which serves a pixel's fragments in primitive order.
 	bool ordered_input_attachment_read = false;
 	/// Mali, any part and driver: Spin GPU During Readbacks is not run. On a Mali-G57 with malisx2 and
 	/// calibrated timestamps, spin on and off gave the same frame times and CPU time in every scene
@@ -453,7 +461,6 @@ class GpuProfileDetector
 public:
 	static GpuProfileOverride ParseOverride(std::string_view value);
 	static const char* OverrideToConfigString(GpuProfileOverride value);
-	static const char* OverrideToString(GpuProfileOverride value);
 	static const char* RuntimeProfileToString(RuntimeGpuProfile value);
 	static const char* ArchitectureToString(MobileGpuArchitecture value);
 

@@ -15,6 +15,7 @@ import com.armsx2.i18n.I18n
 import com.armsx2.i18n.str
 import com.armsx2.runtime.MainActivityRuntime
 import com.armsx2.ui.arcade.ArcadeViewModel
+import com.armsx2.ui.bios.BiosClashPrompt
 import com.armsx2.ui.bios.BiosManagerViewModel
 import com.armsx2.ui.bios.InstalledBios
 
@@ -34,6 +35,7 @@ internal fun ps2BiosOpener(controller: Ps2Controller): (GameInfo?) -> Unit {
         controller.tell(text)
         vm.dismissError()
     }
+    BiosClashPrompt(vm)
     var game by remember { mutableStateOf<GameInfo?>(null) }
     val title = str("setup.step.bios.title")
     val active = str("backend.driver.active")
@@ -63,7 +65,8 @@ internal fun ps2BiosOpener(controller: Ps2Controller): (GameInfo?) -> Unit {
                 if (s.perGameBios != null) add(Ps2Option(useGlobal) { vm.clearGameBios() })
             }
             if (!item.selected) add(Ps2Option(deleteWord) {
-                controller.ask("$deleteWord\n${item.file.name}", yes = deleteWord) { vm.delete(item) }
+                val deletion = vm.deletion(item)
+                controller.ask("$deleteWord\n${deletion.question}", yes = deleteWord) { vm.delete(deletion) }
             })
         }
         return Ps2Node.Action("bios:${item.file.name}", item.file.name, sub = value, options = options) {

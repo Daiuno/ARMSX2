@@ -1,5 +1,10 @@
 add_pcsx2_test(core_test
+	achievements_client_tests.cpp
+	cdvd_late_read_tests.cpp
+	cdvd_lock_tests.cpp
+	cdvd_precache_tests.cpp
 	cdvd_seek_tests.cpp
+	cdvd_state_disc_size_tests.cpp
 	chd_writer_tests.cpp
 	cue_sheet_tests.cpp
 	ee_fpu_regfile_tests.cpp
@@ -10,7 +15,6 @@ add_pcsx2_test(core_test
 	gif_path_buffer_tests.cpp
 	mtvu_path1_tests.cpp
 	vsync_packet_tests.cpp
-	vk_panel_policy_tests.cpp
 	gif_room_wait_tests.cpp
 	ee_clamp_mode_tests.cpp
 	vu_clamp_mode_tests.cpp
@@ -34,6 +38,7 @@ add_pcsx2_test(core_test
 	placement_turn_tests.cpp
 	placement_demand_tests.cpp
 	iop_thread_metrics_tests.cpp
+	performance_metrics_speed_tests.cpp
 	iop_thread_channels_tests.cpp
 	iop_lag_control_tests.cpp
 	iop_lag_rules_tests.cpp
@@ -48,9 +53,14 @@ add_pcsx2_test(core_test
 	iop_thread_fpcr_tests.cpp
 	iop_thread_threaded_tests.cpp
 	iop_thread_seccomp_tests.cpp
+	achievements_hardcore_tests.cpp
+	host_plural_tests.cpp
+	input_device_swap_tests.cpp
 	pad_input_tests.cpp
 	pad_press_tests.cpp
 	pad_script_tests.cpp
+	rumble_relay_tests.cpp
+	pine_wire_tests.cpp
 	placement_host_view_tests.cpp
 	placement_wait_policy_tests.cpp
 	trigger_rest_deadzone_tests.cpp
@@ -63,11 +73,15 @@ add_pcsx2_test(core_test
 	sif_pump_tests.cpp
 	sbus_tests.cpp
 	savestate_legacy_tests.cpp
+	savestate_preview_tests.cpp
 	settings_precedence_tests.cpp
 	settings_migration_tests.cpp
+	gsrunner_settings_tests.cpp
+	sdl_session_tests.cpp
 	headless_shot_tests.cpp
 	onscreen_keyboard_tests.cpp
 	onscreen_keyboard_ui_tests.cpp
+	big_picture_settings_tests.cpp
 	texture_upscale_setting_tests.cpp
 	ee_cycle_rate_controller_tests.cpp
 	ee_cycle_rate_eligibility_tests.cpp
@@ -77,13 +91,45 @@ add_pcsx2_test(core_test
 	namco_ic_card_tests.cpp
 	sanwa_crp_tests.cpp
 	card_file_tests.cpp
+	hard_disk_tests.cpp
+	HardDiskTestSupport.h
+	DiscImageTestSupport.h
+	usb_microphone_tests.cpp
+	usb_transfer_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp
 )
 
+if(ENABLE_PINE_DEBUGGER)
+	target_sources(core_test PRIVATE
+		pine_artifact_tests.cpp
+		pine_checkpoint_tests.cpp
+		pine_order_tests.cpp
+		pine_point_tests.cpp
+		pine_register_tests.cpp
+		pine_packet_tests.cpp
+		pine_image_tests.cpp
+		pine_entry_tests.cpp
+		pine_draw_tests.cpp
+		pine_gs_tests.cpp
+		pine_trace_tests.cpp
+		pine_source_proof_tests.cpp
+		pine_session_tests.cpp
+		pine_discard_tests.cpp
+		PineMachineTests.cpp
+		pine_threads_tests.cpp
+		pine_inspect_tests.cpp)
+endif()
+
 # The game database tests parse the real GameIndex.yaml and the mobile overlay from the source tree.
 set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_GAMEINDEX_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";ARMSX2_GAMEDB_OVERLAY_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
+
+# The settings pcsx2-gsrunner replays with. The runner is a program, so the test compiles the file itself.
+target_sources(core_test PRIVATE ${CMAKE_SOURCE_DIR}/pcsx2-gsrunner/ReplaySettings.cpp)
+
+# The same for what the SDL frontend decides about its settings, a start and a stop.
+target_sources(core_test PRIVATE ${CMAKE_SOURCE_DIR}/pcsx2-sdl/Session.cpp)
 
 # The path-1 tests open the GS thread with the null renderer, which loads its fonts from the source tree.
 set_source_files_properties(mtvu_path1_tests.cpp vsync_packet_tests.cpp PROPERTIES COMPILE_DEFINITIONS
@@ -92,6 +138,11 @@ set_source_files_properties(mtvu_path1_tests.cpp vsync_packet_tests.cpp PROPERTI
 # The embedded-resources test compares the renderer's shader text with the file in the source tree.
 set_source_files_properties(embedded_resources_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_SOURCE_CONVERT_GLSL=\"${CMAKE_SOURCE_DIR}/bin/resources/shaders/vulkan/convert.glsl\"")
+
+# The arcade card tests read their transcripts and sample card from the source tree. __FILE__ does not
+# lead there when ccache has a base directory (as in CI): it makes the path relative to the build directory.
+set_source_files_properties(sanwa_crp_tests.cpp card_file_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"CORE_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
 
 if(ARCH_ARM64)
 	# Phase 0.6: ARM64 JIT toolchain smoke test (emit + execute ARM64 code).
@@ -106,6 +157,50 @@ if(USE_VULKAN)
 	target_sources(core_test PRIVATE lsfg_device_lost_tests.cpp)
 	target_sources(core_test PRIVATE lsfg_swap_chain_rebuild_tests.cpp)
 	target_sources(core_test PRIVATE vk_window_system_tests.cpp vk_instance_tests.cpp)
+	target_sources(core_test PRIVATE vk_device_features_tests.cpp vk_device_state_tests.cpp)
+	set_source_files_properties(vk_device_features_tests.cpp vk_device_state_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+		"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
+
+	# Frame generation is only in the Android builds of the core. This program compiles GSLsfg.cpp itself with frame
+	# generation in, and the linker takes that one instead of the core's, which works while the core is a static
+	# library. The test file has a stand-in for the interpolator (FrameGen.cpp), whose shaders are in the player's own
+	# Lossless.dll.
+	get_target_property(core_library_type PCSX2 TYPE)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WAYLAND_API AND core_library_type STREQUAL "STATIC_LIBRARY")
+		set(vulkan_dir ${CMAKE_SOURCE_DIR}/pcsx2/GS/Renderers/Vulkan)
+		add_pcsx2_test(vk_frame_generation_tests
+			StubHost.cpp
+			vk_frame_generation_tests.cpp
+			${vulkan_dir}/GSLsfg.cpp
+			${vulkan_dir}/FrameGen/LsfgUtil.cpp
+			${vulkan_dir}/FrameGen/LsfgVkCompat.cpp
+		)
+		target_compile_definitions(vk_frame_generation_tests PRIVATE
+			ARMSX2_HAS_LSFG=1
+			ARMSX2_SOURCE_RESOURCES="${CMAKE_SOURCE_DIR}/bin/resources"
+		)
+		target_include_directories(vk_frame_generation_tests PRIVATE ${vulkan_dir}/FrameGen)
+		target_link_libraries(vk_frame_generation_tests PRIVATE PCSX2_FLAGS PCSX2 common)
+
+		# The same with the interpolator itself, for the parts of it that need no real shaders. The test writes a
+		# Lossless.dll with empty ones and stands in for the translator of its D3D11 shaders (3rdparty/dxbc).
+		file(GLOB frame_generation_sources CONFIGURE_DEPENDS ${vulkan_dir}/FrameGen/*.cpp)
+		add_pcsx2_test(vk_frame_generation_passes_tests
+			StubHost.cpp
+			vk_frame_generation_passes_tests.cpp
+			${vulkan_dir}/GSLsfg.cpp
+			${frame_generation_sources}
+		)
+		target_compile_definitions(vk_frame_generation_passes_tests PRIVATE
+			ARMSX2_HAS_LSFG=1
+			ARMSX2_SOURCE_RESOURCES="${CMAKE_SOURCE_DIR}/bin/resources"
+		)
+		target_include_directories(vk_frame_generation_passes_tests PRIVATE
+			${vulkan_dir}/FrameGen
+			${CMAKE_SOURCE_DIR}/platforms/android/app/src/main/cpp/3rdparty/dxbc/armsx2
+		)
+		target_link_libraries(vk_frame_generation_passes_tests PRIVATE PCSX2_FLAGS PCSX2 common)
+	endif()
 endif()
 
 # The recompiler differential-test harness drives the arm64 JIT through

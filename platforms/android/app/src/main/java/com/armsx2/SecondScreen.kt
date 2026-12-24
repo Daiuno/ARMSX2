@@ -21,6 +21,17 @@ import com.armsx2.runtime.MainActivityRuntime
 import com.armsx2.ui.achievements.baseSet
 import kr.co.iefriends.pcsx2.NativeApp
 
+/** The performance display over the game: [hide] takes it off while the second screen shows it, and
+ *  [restore] puts back what the player has. Without a second screen neither happens. */
+internal class GameOsd(private val hide: () -> Unit, private val restore: () -> Unit) {
+    private var hidden = false
+
+    fun route(toPanel: Boolean) {
+        if (toPanel) hide() else if (hidden) restore()
+        hidden = toPanel
+    }
+}
+
 /**
  * Utility panel on a SECOND display — Ayn Thor, the Retroid dual-screen add-on, or anything else
  * Android reports as an extra display (requested by Mike22). Shows live stats and the actions you
@@ -179,20 +190,20 @@ object SecondScreen {
     }
 
     /** Suppress the on-game OSD while the panel is up; restore the user's own flags when it isn't. */
-    private fun applyOsdRouting() {
-        val suppress = moveOsd.value && presentation?.isShowing == true
-        runCatching {
-            if (suppress) {
+    private fun applyOsdRouting() = gameOsd.route(toPanel = moveOsd.value && presentation?.isShowing == true)
+
+    private val gameOsd = GameOsd(
+        hide = {
+            runCatching {
                 NativeApp.osdApplyFlags(
                     false, false, false, false, false, false, false, false, false, false, false, false,
                 )
-            } else {
-                // Re-assert the user's own OSD mode rather than blanket-true, so someone who had
-                // most stats off doesn't get them all switched on when the panel goes away.
-                com.armsx2.ui.InGameOverlay.reapplyOsdMode()
             }
-        }
-    }
+        },
+        // Re-assert the user's own OSD mode rather than blanket-true, so someone who had
+        // most stats off doesn't get them all switched on when the panel goes away.
+        restore = { runCatching { com.armsx2.ui.InGameOverlay.reapplyOsdMode() } },
+    )
 
     /** User toggle (App settings). Default OFF — dual-screen owners turn it on themselves, and it
      *  should never surprise someone who plugs into a TV or casts (asked for by Shane [TDD]). */
@@ -451,6 +462,9 @@ object SecondScreen {
             // unplugging the display are the ways out.
             setCancelable(false)
             setCanceledOnTouchOutside(false)
+            // A tap here must not take the input focus from the main screen: Android cancels every key held there,
+            // and the game would lose the controller until the main screen is touched again.
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             dp = resources.displayMetrics.density
             val pad = (dp * 14).toInt()
 
@@ -842,14 +856,12 @@ object SecondScreen {
                 SecondScreenTile.ASPECT -> {
                     // Cycles the nine display modes the in-game menu offers, through the same
                     // save path, so it lands in the same scope (per-game when the game has one).
-                    val cur = com.armsx2.ui.InGameOverlay.settingsState.value
-                    com.armsx2.ui.InGameOverlay.saveSettings(
-                        cur.copy(output = cur.output.copy(aspectRatio = (cur.output.aspectRatio + 1) % 9)),
-                    )
+                    com.armsx2.ui.InGameOverlay.changeRunningGame {
+                        it.copy(output = it.output.copy(aspectRatio = (it.output.aspectRatio + 1) % 9))
+                    }
                 }
                 SecondScreenTile.SLOT ->
-                    MainActivityRuntime.currentSaveSlot.intValue =
-                        (MainActivityRuntime.currentSaveSlot.intValue + 1) % 10
+                    MainActivityRuntime.cycleQuickSlot(1)
                 SecondScreenTile.HIDE ->
                     MainActivityRuntime.instance?.let { SecondScreen.set(it.applicationContext, false) }
                 else -> Unit
@@ -933,6 +945,7 @@ object SecondScreen {
                 runCatching { trackAchievements() }
             } else {
                 raItems = emptyList()
+                raBase = emptyList()
             }
 
             // Read charge straight from BatteryManager rather than plumbing state over from the
@@ -1025,10 +1038,11 @@ object SecondScreen {
                         I18n.get(tile.labelKey),
                     )
                     SecondScreenTile.SLOT ->
-                        tileFace(tile.icon, MainActivityRuntime.currentSaveSlot.intValue.toString())
+                        tileFace(tile.icon, if (MainActivityRuntime.rotateQuickStates.value) I18n.get("savestate.quick.rotateChoice")
+                            else (MainActivityRuntime.currentSaveSlot.intValue + 1).toString())
                     SecondScreenTile.ASPECT -> tileFace(
                         tile.icon,
-                        aspectLabel(com.armsx2.ui.InGameOverlay.settingsState.value.output.aspectRatio),
+                        aspectLabel(com.armsx2.ui.InGameOverlay.runningSettings().output.aspectRatio),
                     )
                     else -> null
                 }
@@ -1108,7 +1122,7 @@ object SecondScreen {
          */
         private fun achievementSummary(): String {
             if (raBase.isEmpty()) return I18n.get("secondScreen.tile.achievements") + "\n—"
-            val hardcore = runCatching { NativeApp.isHardcorePersisted() }.getOrDefault(false)
+            val hardcore = runCatching { NativeApp.isHardcoreMode() }.getOrDefault(false)
             val mode = if (hardcore) "🏆 " + I18n.get("secondScreen.ra.hardcore")
             else "🎖 " + I18n.get("secondScreen.ra.casual")
             return mode + "\n" + raBase.count { it.unlocked } + "/" + raBase.size
@@ -1146,6 +1160,16 @@ object SecondScreen {
         @Deprecated("Dialog.onBackPressed", ReplaceWith(""))
         override fun onBackPressed() {
             // Intentionally nothing — the panel is not dismissable from the second screen.
+        }
+
+        /** The system can refuse the window after [onStart] has run. Then nothing else calls [onStop]. */
+        override fun show() {
+            try {
+                super.show()
+            } catch (e: Exception) {
+                onStop()
+                throw e
+            }
         }
 
         override fun onStart() {

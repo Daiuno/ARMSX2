@@ -73,17 +73,6 @@ namespace OpcodeImpl {
 	void recCOP2_VRSQRT();
 	// Clip
 	void recCOP2_VCLIP();
-} // namespace OpcodeImpl
-
-// Branch helper — not implemented on ARM64. Callers (iCOP0/iFPU/COP2 macro
-// paths) drive SaveBranchState/SetBranchImm directly instead. Fail loudly
-// rather than silently no-op if a future port wires this in by mistake.
-void recDoBranchImm(u32 branchTo, u32* jmpSkip, bool isLikely, bool swappedDelaySlot)
-{
-	pxFailRel("recDoBranchImm is not implemented on ARM64");
-}
-
-namespace OpcodeImpl {
 
 namespace Interp = R5900::Interpreter::OpcodeImpl;
 
@@ -157,7 +146,7 @@ void recBREAK()
 		endMacroOp_arm64(mode); \
 	}
 
-// Transfer ops — native codegen for QMFC2/QMTC2/CFC2, CTC2 stays interpreter
+// Transfer ops — native codegen; CTC2 to FBRST or CMSAR1 calls the interpreter
 static void recVQMFC2() { recCOP2_QMFC2(); }
 static void recVQMTC2() { recCOP2_QMTC2(); }
 static void recVCFC2()  { recCOP2_CFC2(); }

@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
+// SPDX-License-Identifier: GPL-3.0+
+
+#include "Session.h"
+
+#include "pcsx2/Config.h"
+#include "pcsx2/Host.h"
+#include "pcsx2/ImGui/FullscreenUI.h"
+#include "pcsx2/ImGui/ImGuiFullscreen.h"
+#include "pcsx2/MTGS.h"
+#include "pcsx2/SIO/Pad/Pad.h"
+#include "pcsx2/VMManager.h"
+
+#include "common/MemorySettingsInterface.h"
+
+#include "IconsPromptFont.h"
+
+#include <utility>
+
+void SDLFrontend::ApplyFrontendSettings(SettingsInterface& si)
+{
+	// Pads are read through SDL and nothing else here, for the game and for the menus, so it cannot be turned off.
+	si.SetBoolValue("InputSources", "SDL", true);
+}
+
+void SDLFrontend::ResetSettings(SettingsInterface& si, bool folders, bool core, bool controllers, bool hotkeys, bool ui,
+	const InputManager::GenericInputBindingMapping& controller)
+{
+	MemorySettingsInterface old;
+	Pad::CopyConfiguration(&old, si, false, true, true);
+
+	VMManager::SetDefaultSettings(si, folders, core, controllers, hotkeys, ui);
+
+	if (controllers && !Pad::MapController(si, 0, controller))
+		Pad::CopyConfiguration(&si, old, false, true, false);
+	Pad::CopyConfiguration(&si, old, false, false, true);
+}
+
+// Whether a button of the first pad is on a controller. The default ones are keys.
+static bool FirstPadHasControllerButtons(const SettingsInterface& si)
+{
+	const std::string section = Pad::GetConfigSection(0);
+	const Pad::ControllerInfo* const info = Pad::GetConfigControllerType(si, section.c_str(), 0);
+	if (!info)
+		return false;
+
+	for (const InputBindingInfo& bi : info->bindings)
+	{
+		for (const std::string& binding : si.GetStringList(section.c_str(), bi.name))
+		{
+			if (binding.find("SDL-") != std::string::npos)
+				return true;
+		}
+	}
+	return false;
+}
+
+bool SDLFrontend::FirstPad::ControllerConnected(SettingsInterface& si, const InputManager::GenericInputBindingMapping& buttons)
+{
+	if (!m_waits_for_controller || buttons.empty())
+		return false;
+
+	m_waits_for_controller = false;
+	return !FirstPadHasControllerButtons(si) && Pad::MapController(si, 0, buttons);
+}
+
+SDLFrontend::StartMode SDLFrontend::ChooseStart(const VMBootParameters& params, bool big_picture)
+{
+	if (!params.filename.empty() || params.source_type.has_value())
+		return StartMode::Boot;
+	if (!params.save_state.empty())
+		return StartMode::StateWithoutDisc;
+
+	return big_picture ? StartMode::BigPicture : StartMode::Nothing;
+}
+
+bool SDLFrontend::AsksToResume(const VMBootParameters& params)
+{
+	return !params.filename.empty() && !params.source_type.has_value() && params.save_state.empty();
+}
+
+void SDLFrontend::StopRequest::Ask(bool save_state)
+{
+	Answer expected = Answer::None;
+	m_answer.compare_exchange_strong(expected, save_state ? Answer::Save : Answer::DontSave);
+}
+
+bool SDLFrontend::StopRequest::Take(bool by_default, bool has_game)
+{
+	const Answer answer = m_answer.exchange(Answer::None);
+	return has_game && ((answer == Answer::None) ? by_default : (answer == Answer::Save));
+}
+
+SDLFrontend::CardWait::State SDLFrontend::CardWait::Update(bool writing, bool running, bool waits_for_resume, Clock::time_point now)
+{
+	if (running && m_state != State::Saving)
+		m_since = now;
+
+	if (writing && running && now - m_since < LIMIT)
+		m_state = State::Saving;
+	else if (writing && !running && waits_for_resume && m_state != State::None)
+		m_state = State::Paused;
+	else
+		m_state = State::None;
+	return m_state;
+}
+
+// Whether the last toast of ShowCardWait() has not been taken back. GS thread.
+static bool s_card_wait_toast = false;
+
+void SDLFrontend::ShowCardWait(CardWait::State state)
+{
+	static constexpr const char* KEY = "StopWaitsForMemoryCard";
+
+	if (std::exchange(s_card_wait_toast, false))
+		ImGuiFullscreen::ClearToast();
+	if (state == CardWait::State::None)
+	{
+		Host::RemoveKeyedOSDMessage(KEY);
+		return;
+	}
+
+	const char* const message = (state == CardWait::State::Saving) ?
+		"The game is saving to the memory card. It closes when that is done." :
+		"The game is paused while it saves to the memory card. It closes when you resume it and that is done.";
+	Host::AddIconOSDMessage(KEY, ICON_PF_MEMORY_CARD, message, Host::OSD_WARNING_DURATION);
+
+	// Big Picture draws toasts over its open windows, but no messages.
+	if (FullscreenUI::HasActiveWindow())
+	{
+		ImGuiFullscreen::ShowToast(ICON_PF_MEMORY_CARD, message, Host::OSD_WARNING_DURATION);
+		s_card_wait_toast = true;
+	}
+
+	// Until Big Picture has been opened once, nothing is presented while a game is paused. One frame would not do: a
+	// message fades in.
+	if (state == CardWait::State::Paused)
+		MTGS::SetRunIdle(true);
+}

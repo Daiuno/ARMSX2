@@ -241,17 +241,17 @@ namespace
 //                             Rebuilt at init and reset.
 //
 //   prog.contentHash        — 128-bit hash of (kMvuCompilerAbiVersion |
-//                             optionsSentinel | VU index | whole microMem image
-//                             as cached on prog.data). Computed by mVUcacheProg
-//                             after data is filled. This is the cross-process
-//                             identity used as the on-disk cache key and the
-//                             in-process contentMap key.
+//                             optionsSentinel | VU index | the whole microMem
+//                             image the program was created for). It is the key
+//                             of the in-process contentMap and of a VU0 program
+//                             in the on-disk cache.
 //
-// contentHash is only *populated* here — it is not yet wired into the search
-// fast path, because under doWholeProgCompare=false (the default) the bytes
-// outside the recorded ranges are stale and short-circuiting on the whole-image
-// hash would over-restrict matches. The contentMap consumes the hash with
-// whole-image semantics.
+// The program search looks through the start PC's own list first and compares
+// only the ranges each program was compiled from. When none matches it computes
+// the hash of micro memory (mVUcomputeProgramHash), looks in the contentMap and,
+// for VU0, in the on-disk cache, and passes the hash to mVUcreateProg if there is
+// no program for that image. mVUcacheProg takes a program out of the contentMap
+// when code compiled into it later came from other bytes than its image.
 //------------------------------------------------------------------
 
 void mVUbuildOptionsSentinel(microVU& mVU)
@@ -435,6 +435,17 @@ static __fi void mVUdequePushUnique(microProgramList* list, microProgram* prog)
 	}
 	list->push_front(prog);
 	++prog->refcount;
+}
+
+// Puts `prog` at the front of `list`, whether or not it is in it already.
+static __fi void mVUdequeToFront(microProgramList* list, microProgram* prog)
+{
+	const auto it = std::find(list->begin(), list->end(), prog);
+	if (it != list->end())
+		list->erase(it);
+	else
+		++prog->refcount;
+	list->push_front(prog);
 }
 
 //------------------------------------------------------------------
@@ -1177,7 +1188,7 @@ void mVUGenerateModelStubs(mV)
 }
 
 // Resets Rec Data
-void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
+void mVUreset(microVU& mVU)
 {
 	EECycleRate::NoteVuReset(mVU.index);
 
@@ -1212,25 +1223,6 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	// activation point when the user toggled the cache or vu-aot on — settings
 	// changes funnel through ClearCPUExecutionCaches → this reset.
 	mVUProgCache::Init(mVU);
-
-	if (THREAD_VU1 && !vu1Idle)
-	{
-		DevCon.Warning("mVU Reset");
-		// MTVU switched on during gameplay: finish the running VU1 program here.
-		// Only a microVU1 with a dispatcher can be running one. At VM init the
-		// busy bit can be left over from the previous VM (vuMemReset clears it
-		// later, in SysMemory::Reset), and after a CPU thread session ended
-		// microVU1's code memory is zeroes until VU1's own reset, which comes
-		// after VU0's: calling into it was the SIGILL at the region's start.
-		if (VU0.VI[REG_VPU_STAT].UL & 0x100)
-		{
-			if (CpuVU1 != &CpuMicroVU1 || microVU1.startFunct)
-				CpuVU1->Execute(vu1RunCycles);
-			else
-				DevCon.Warning("mVU Reset: VU1 marked busy with no microVU1 dispatcher, not run");
-		}
-		VU0.VI[REG_VPU_STAT].UL &= ~0x100;
-	}
 
 	// Set up the code cache for vixl emission. Capacity deliberately runs
 	// mVUcacheSafeZone past prog.x86end, i.e. to the PHYSICAL end of the rec
@@ -1343,6 +1335,7 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	for (microProgram*& prog : mVU.mvuOrphanedProgs)
 		mVUdeleteProg(mVU, prog);
 	mVU.mvuOrphanedProgs.clear();
+	mVU.mvuLostImages.clear();
 	mVUfreeJumpTables(mVU);
 
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
@@ -1392,6 +1385,7 @@ void mVUclose(microVU& mVU)
 	for (microProgram*& prog : mVU.mvuOrphanedProgs)
 		mVUdeleteProg(mVU, prog);
 	mVU.mvuOrphanedProgs.clear();
+	mVU.mvuLostImages.clear();
 	mVUfreeJumpTables(mVU);
 
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
@@ -1414,11 +1408,6 @@ static __fi void mVUquickInstall(microVU& mVU, u32 slot, microProgram* prog)
 // Clears Block Data in specified range
 __fi void mVUclear(mV, u32 addr, u32 size)
 {
-	// Every micro-mem write advances the generation; programs compare it
-	// against their writeGenAtAnchor so mVUcacheProg knows whether the live
-	// image can still match their anchored contentHash (drift check).
-	mVU.microMemWriteGen++;
-
 	// Disarm the parked resume on ANY micro-mem write — same unconditional
 	// contract as the lpState zero below. A mid-run write to the running
 	// program's code must force the next dispatch through the full
@@ -1546,8 +1535,7 @@ __ri microProgram* mVUcreateProg(microVU& mVU, int startPC, const XXH128_hash_t&
 	prog->ranges = new std::deque<microRange>();
 	prog->startPC = startPC;
 	prog->refcount = 0; // Caller increments when pushing into a per-PC deque.
-	if(doWholeProgCompare)
-		mVUcacheProg(mVU, *prog);
+	memcpy(prog->data, mVU.regs().Micro, mVU.microMemSize);
 
 	// Anchor the program's content identity and register it in the per-VU
 	// contentMap. Callers pass the hash they already computed from live
@@ -1559,7 +1547,7 @@ __ri microProgram* mVUcreateProg(microVU& mVU, int startPC, const XXH128_hash_t&
 	// subsequent re-caches don't shift the contentMap key.
 	prog->contentHash      = contentHash;
 	prog->contentHashValid = true;
-	prog->writeGenAtAnchor = mVU.microMemWriteGen;
+	prog->keepsImage       = mVU.mvuLostImages.contains(contentHash);
 	mVUcontentMapInsert(mVU, prog);
 
 	double cacheSize = (double)((uptr)mVU.prog.x86end - (uptr)mVU.prog.x86start);
@@ -1586,53 +1574,30 @@ static __ri void mVUcontentMapEvict(microVU& mVU, microProgram& prog)
 	{
 		mVU.mvuContentMap.erase(it);
 		mVU.mvuOrphanedProgs.push_back(&prog);
+		mVU.mvuLostImages.insert(prog.contentHash);
 	}
 	prog.contentHashValid = false;
 }
 
 __ri void mVUcacheProg(microVU& mVU, microProgram& prog)
 {
-	if (!doWholeProgCompare)
+	// The bytes the program was just compiled from. They are its image's own,
+	// unless micro memory was written after the program was created and the
+	// compile reached what changed. Then the program is a mixed compile that
+	// stands for no single image, and the contentMap must stop serving it for
+	// the image it was created for: a hash hit there is not confirmed by a
+	// compare. Pinned by mvu_contentmap_drift_tests.cpp.
+	const u32 start = doWholeProgCompare ? 0 : mVUrange.start;
+	const u32 size = (doWholeProgCompare ? mVU.microMemSize : mVUrange.end) - start;
+	u8* const image = reinterpret_cast<u8*>(prog.data) + start;
+	const u8* const live = mVU.regs().Micro + start;
+	if (memcmp(image, live, size))
 	{
-		auto cmpOffset = [&](void* x) { return (u8*)x + mVUrange.start; };
-		memcpy(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (mVUrange.end - mVUrange.start));
-	}
-	else
-	{
-		if (!mVU.index)
-			memcpy(prog.data, mVU.regs().Micro, 0x1000);
-		else
-			memcpy(prog.data, mVU.regs().Micro, 0x4000);
+		memcpy(image, live, size);
+		if (prog.contentHashValid)
+			mVUcontentMapEvict(mVU, prog);
 	}
 	mVUdumpProg(mVU, prog);
-
-	// Do NOT recompute contentHash here. The hash is anchored at mVUcreateProg
-	// from live microMem and pinned for the program's lifetime so the contentMap
-	// key stays stable across mVUsetupRange-driven re-caches (range expansions
-	// don't change identity).
-	//
-	// But a re-cache CAN change the program's content: after a write outside
-	// the program's compiled ranges (which range-aware mVUclear correctly
-	// lets it survive), an extension compile into the written region syncs
-	// the NEW live bytes here — the instance is then a mixed compile that no
-	// longer corresponds to its anchor image, while the contentMap would
-	// still serve it for that anchor hash with no memcmp confirm. If the
-	// anchor image is later re-uploaded (A/B/A double-buffering), the deque
-	// walk correctly rejects the program (ranges memcmp fails) but the hash
-	// hit re-installs it — executing code compiled from the other image.
-	// Detect drift here and evict from the hash layer. Gated on the write
-	// generation so the common warmup path (extensions with no intervening
-	// write) never pays the whole-image hash. If the image matches the
-	// anchor again (writes restored it), re-arm instead of hashing forever.
-	// Pinned by mvu_contentmap_drift_tests.cpp.
-	if (prog.contentHashValid && prog.writeGenAtAnchor != mVU.microMemWriteGen)
-	{
-		const XXH128_hash_t liveHash = mVUcomputeProgramHash(mVU);
-		if (liveHash.low64 != prog.contentHash.low64 || liveHash.high64 != prog.contentHash.high64)
-			mVUcontentMapEvict(mVU, prog);
-		else
-			prog.writeGenAtAnchor = mVU.microMemWriteGen;
-	}
 }
 
 u64 mVUrangesHash(microVU& mVU, microProgram& prog)
@@ -1717,6 +1682,64 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 	return true;
 }
 
+// The block of `prog` for (startPC, pState), or null.
+static __fi const microBlock* mVUfindEntry(microVU& mVU, const microProgram& prog, u32 startPC, uptr pState)
+{
+	microBlockManager* const blocks = prog.block[startPC / 8];
+	return blocks ? blocks->search(mVU, (microRegInfo*)pState) : nullptr;
+}
+
+// Whether entering `block` leaves its program as it is: the program has it and,
+// for VU1, the VU AOT tier has nothing newer to place over it.
+static __fi bool mVUentryReady(microVU& mVU, const microBlock* block)
+{
+	return block && (!mVU.index || mVUvuAotUpToDate(*block));
+}
+
+// `prog` matches micro memory over its own ranges, but an entry at
+// (startPC, pState) would make it take in code: `entry`, its block there, is not
+// ready (mVUentryReady). Returns the program to use: `prog`, or another that
+// suits the entry better.
+//
+// A program's ranges cover only what was compiled into it, so one that holds
+// little more than a routine the game keeps resident matches every image the
+// game swaps in around that routine. Code of another image ties it to that
+// image: it no longer matches the one it was created for, which gets a new
+// program. Once is harmless, and the program goes on to learn more of the
+// routine. But the new program can go the same way, and the next: God of War II
+// made 400 programs of 80 images every ten seconds, until the placement slots
+// ran out and the whole code cache was reset.
+//
+// So the second program of an image takes in only code that is known to be right
+// for its own image too. For other code this looks for another program of `list`
+// that matches and has the entry, then for the program created for exactly the
+// image in micro memory. If there is neither, the code goes into `prog` as ever.
+static __ri microProgram* mVUprogForEntry(microVU& mVU, const microProgramList& list, microProgram& prog, u32 startPC, uptr pState, const microBlock* entry)
+{
+	if (!mVU.index || !prog.keepsImage || mVUchunkFitsImage(mVU, prog, startPC, *reinterpret_cast<const microRegInfo*>(pState), entry != nullptr))
+		return &prog;
+
+	for (microProgram* const p : list)
+	{
+		if (p != &prog && mVUentryReady(mVU, mVUfindEntry(mVU, *p, startPC, pState)) && mVUcmpProg(mVU, *p))
+			return p;
+	}
+	const auto it = mVU.mvuContentMap.find(mVUcomputeProgramHash(mVU));
+	return it != mVU.mvuContentMap.end() ? it->second : &prog;
+}
+
+// Makes `prog` the program of `slot` and returns its entry for
+// (startPC, pState), compiled now if it has none.
+static void* mVUenterProg(microVU& mVU, u32 slot, microProgram* prog, u32 startPC, uptr pState)
+{
+	mVU.prog.isSame = -1;
+	mVU.prog.cur = prog;
+	mVUdequeToFront(mVU.prog.prog[slot], prog);
+	mVUquickInstall(mVU, slot, prog);
+	mVU.prog.quick[slot].block = prog->block[startPC / 8];
+	return mVUblockFetch(mVU, startPC, pState);
+}
+
 // Searches for Cached Micro Program and sets prog.cur to it
 _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 {
@@ -1748,17 +1771,18 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 #ifdef mVUcacheTrace
 				mVUCacheTraceObserveWalk(mVU.index, walkIters, /*matched=*/true, /*matchPos=*/walkIters - 1);
 #endif
-				quick.block = it[0]->block[startPC / 8];
-				mVUquickInstall(mVU, slot, it[0]);
-				list->erase(it);
-				list->push_front(quick.prog);
-
-				if (quick.block == nullptr)
+				microProgram* const prog = *it;
+				const microBlock* const entry = mVUfindEntry(mVU, *prog, startPC, pState);
+				if (!mVUentryReady(mVU, entry))
 				{
-					void* entryPoint = mVUblockFetch(mVU, startPC, pState);
-					return entryPoint;
+					if (microProgram* const other = mVUprogForEntry(mVU, *list, *prog, startPC, pState, entry); other != prog)
+						return mVUenterProg(mVU, slot, other, startPC, pState);
 				}
-				return mVUentryGet(mVU, quick.block, startPC, pState);
+				quick.block = prog->block[startPC / 8];
+				mVUquickInstall(mVU, slot, prog);
+				list->erase(it);
+				list->push_front(prog);
+				return entry ? entry->hostEntry : mVUblockFetch(mVU, startPC, pState);
 			}
 		}
 
@@ -1833,16 +1857,16 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 		return entryPoint;
 	}
 
+	const microBlock* const entry = mVUfindEntry(mVU, *quick.prog, startPC, pState);
+	if (!mVUentryReady(mVU, entry))
+	{
+		if (microProgram* const other = mVUprogForEntry(mVU, *list, *quick.prog, startPC, pState, entry); other != quick.prog)
+			return mVUenterProg(mVU, slot, other, startPC, pState);
+	}
 	mVU.prog.isSame = -1;
 	mVU.prog.cur = quick.prog;
 	quick.block = mVU.prog.cur->block[startPC / 8];
-
-	if (quick.block == nullptr)
-	{
-		void* entryPoint = mVUblockFetch(mVU, startPC, pState);
-		return entryPoint;
-	}
-	return mVUentryGet(mVU, quick.block, startPC, pState);
+	return entry ? entry->hostEntry : mVUblockFetch(mVU, startPC, pState);
 }
 
 // Read-only fast path: returns the cached block entry on a pure cache hit,
@@ -1960,18 +1984,18 @@ _mVUt void mVUcleanUp()
 	if ((mVU.prog.x86ptr < mVU.prog.x86start) || (mVU.prog.x86ptr >= mVU.prog.x86end))
 	{
 		Console.WriteLn(vuIndex ? Color_Orange : Color_Magenta, "microVU%d: Program cache limit reached.", mVU.index);
-		mVUreset(mVU, false);
+		mVUreset(mVU);
 	}
 	else if (mVU.placeSlotsUsed >= mVUplaceSlotResetAt)
 	{
 		Console.WriteLn(Color_Orange, "microVU%d: Placement slot limit reached.", mVU.index);
-		mVUreset(mVU, false);
+		mVUreset(mVU);
 	}
 	else if (mVU.progBytes >= mVUprogBytesResetAt)
 	{
 		Console.WriteLn(vuIndex ? Color_Orange : Color_Magenta, "microVU%d: Program memory limit reached (%d programs).",
 			mVU.index, mVU.prog.total);
-		mVUreset(mVU, false);
+		mVUreset(mVU);
 	}
 	else
 		mVU.prog.x86exitAt = mVU.prog.x86end;
@@ -2241,7 +2265,7 @@ void recMicroVU1::Shutdown()
 
 void recMicroVU0::Reset()
 {
-	mVUreset(microVU0, true);
+	mVUreset(microVU0);
 }
 
 void recMicroVU0::Step()
@@ -2252,7 +2276,7 @@ void recMicroVU1::Reset()
 {
 	vu1Thread.WaitVU();
 	vu1Thread.Get_MTVUChanges();
-	mVUreset(microVU1, true);
+	mVUreset(microVU1);
 }
 
 void recMicroVU0::SetStartPC(u32 startPC)

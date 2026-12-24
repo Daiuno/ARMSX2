@@ -17,7 +17,6 @@
 #include "Catalog/BlockingAnswer.h"
 #include "Config.h"
 #include "GS/GS.h"
-#include "GS/Renderers/Common/GSDevice.h"
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 #include "GS/Renderers/Common/GSTexture.h"
 #include "GameList.h"
@@ -30,7 +29,6 @@
 #include "Patch.h"
 #include "SIO/Memcard/MemcardBackup.h"
 #include "SIO/Memcard/MemoryCardFile.h"
-#include "SaveState.h"
 #include "VMManager.h"
 
 #include "common/Console.h"
@@ -58,16 +56,6 @@ namespace
 	/// How long the boot-time restore question waits for an answer before it starts the game anyway.
 	constexpr std::chrono::seconds RESTORE_PROMPT_TIMEOUT{60};
 
-	// A worker thread's only way to reach the GS thread: only the CPU thread may push to the GS ring
-	// (MTGS::RunOnGSThread asserts otherwise), so hop through it. Neither step waits for anything.
-	void PostToGSThread(std::function<void()> function)
-	{
-		Host::RunOnCPUThread([function = std::move(function)]() mutable {
-			if (MTGS::IsOpen())
-				MTGS::RunOnGSThread(std::move(function));
-		});
-	}
-
 	std::string FormatTime(s64 milliseconds_since_epoch)
 	{
 		return std::string(TimeToPrintableString(static_cast<time_t>(milliseconds_since_epoch / 1000)).c_str());
@@ -87,7 +75,7 @@ namespace
 
 	// The backups window's state belongs to the GS thread. Reading the snapshots opens a zip each and
 	// a backup compresses a whole card, so both run on a worker thread that hands its result back with
-	// PostToGSThread. One job at a time.
+	// MTGS::RunOnGSThread. One job at a time.
 
 	struct BackupCard
 	{
@@ -168,7 +156,7 @@ namespace
 
 		StartWorker([]() {
 			std::vector<BackupCard> cards = BuildCardList();
-			PostToGSThread([cards = std::move(cards)]() mutable {
+			MTGS::RunOnGSThread([cards = std::move(cards)]() mutable {
 				s_view.cards = std::move(cards);
 				s_view.loaded = true;
 				s_view.busy = false;
@@ -188,7 +176,7 @@ namespace
 		StartWorker([job = std::move(job)]() {
 			const Backup::Outcome outcome = job();
 			std::vector<BackupCard> cards = BuildCardList();
-			PostToGSThread([outcome, cards = std::move(cards)]() mutable {
+			MTGS::RunOnGSThread([outcome, cards = std::move(cards)]() mutable {
 				if (IsInitialized())
 				{
 					ShowNotice(outcome.ok ? FSUI_STR("Memory Card Backups") : FSUI_STR("Memory Card Backup Failed"), outcome.detail, 8.0f);
@@ -373,9 +361,8 @@ namespace
 
 	// InitializeSaveStateListEntry() in FullscreenUI.cpp builds the tile for a numbered slot from the
 	// game's serial and CRC; an autosave is named differently and the older ones have no slot number at
-	// all, so this fills the same tile from a path. The thumbnail part is the same: the device texture
-	// pool is shared with the GS back thread, so drain it first.
-	bool InitializeAutosaveListEntry(SaveStateListEntry* li, const Autosave::Entry& autosave)
+	// all, so this fills the same tile from a path.
+	void InitializeAutosaveListEntry(SaveStateListEntry* li, const Autosave::Entry& autosave)
 	{
 		li->title = fmt::format("{}##game_slot_{}",
 			autosave.index <= 1 ? FSUI_STR("Autosave") : fmt::format(FSUI_FSTR("Autosave {}"), autosave.index), SlotForAutosave(autosave.index));
@@ -383,25 +370,7 @@ namespace
 		li->slot = SlotForAutosave(autosave.index);
 		li->timestamp = autosave.modified;
 		li->path = autosave.path;
-
-		GSDrainBackQueue();
-		li->preview_texture.reset();
-
-		u32 screenshot_width, screenshot_height;
-		std::vector<u32> screenshot_pixels;
-		if (SaveState_ReadScreenshot(li->path, &screenshot_width, &screenshot_height, &screenshot_pixels))
-		{
-			li->preview_texture =
-				std::unique_ptr<GSTexture>(g_gs_device->CreateTexture(screenshot_width, screenshot_height, 1, GSTexture::Format::Color));
-			if (!li->preview_texture || !li->preview_texture->Update(GSVector4i(0, 0, screenshot_width, screenshot_height),
-											screenshot_pixels.data(), sizeof(u32) * screenshot_width))
-			{
-				Console.Error("Failed to upload autosave image to GPU");
-				if (li->preview_texture)
-					g_gs_device->Recycle(li->preview_texture.release());
-			}
-		}
-		return true;
+		LoadSaveStateListEntryThumbnail(li);
 	}
 } // namespace
 
@@ -562,7 +531,7 @@ void FullscreenUI::ShutdownSavesUI()
 	Backup::SetFallbackRestorePromptHandler(Backup::RestorePromptHandler());
 
 	// A card job in flight finishes first: stopping it halfway through a card swap is worse than
-	// waiting. It ends in PostToGSThread, which does not wait for this thread.
+	// waiting. It ends in MTGS::RunOnGSThread, which does not wait for this thread.
 	if (s_worker.joinable())
 		s_worker.join();
 	s_view = BackupsView();
@@ -610,8 +579,8 @@ void FullscreenUI::AppendAutosaveListEntries(const std::string& serial, u32 crc)
 	for (const Autosave::Entry& autosave : Autosave::List(serial.c_str(), crc))
 	{
 		SaveStateListEntry li;
-		if (InitializeAutosaveListEntry(&li, autosave))
-			s_save_state_selector_slots.push_back(std::move(li));
+		InitializeAutosaveListEntry(&li, autosave);
+		s_save_state_selector_slots.push_back(std::move(li));
 	}
 }
 

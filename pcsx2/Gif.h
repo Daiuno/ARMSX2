@@ -7,7 +7,6 @@
 
 #include "common/StringUtil.h"
 
-#define COPY_GS_PACKET_TO_MTGS 0
 #define PRINT_GIF_PACKET 0
 
 //#define GUNIT_LOG DevCon.WriteLn
@@ -65,6 +64,8 @@ struct gifStruct {
 	u32 mfifocycles;
 	u32 gifqwc;
 	bool gifmfifoirq;
+	u8 ophReadPhase;
+	u16 ophReadTag;
 };
 
 alignas(16) extern gifStruct gif;

@@ -6,7 +6,7 @@
 // Catalog::PatchRepo does the searching and installing; this file is the controller side of it.
 //
 // Everything here runs on the GS thread. The search runs on its own thread and the install on the
-// CPU thread, and each hands its answer back through PostToGSThread. The Patches and Cheats pages
+// CPU thread, and each hands its answer back through MTGS::RunOnGSThread. The Patches and Cheats pages
 // share one search: the community sources cover both, and each page lists its own kind.
 
 #include "Catalog/PatchRepo.h"
@@ -103,16 +103,6 @@ namespace
 		if (!s_repo)
 			s_repo = std::make_shared<Catalog::PatchRepo>(Catalog::GetDefaultFetcher());
 		return s_repo;
-	}
-
-	// The search and the install end on threads that are not the GS thread, and only the CPU thread
-	// may push into the GS ring (MTGS::RunOnGSThread), so hop through it.
-	void PostToGSThread(std::function<void()> function)
-	{
-		Host::RunOnCPUThread([function = std::move(function)]() mutable {
-			if (MTGS::IsOpen())
-				MTGS::RunOnGSThread(std::move(function));
-		});
 	}
 
 	void ShowNotice(const std::string& title, const std::string& text, float seconds = NOTICE_SECONDS)
@@ -373,18 +363,16 @@ namespace
 		s_browser.job = repo->StartSearch(
 			std::move(request),
 			[ticket, large_database](const Catalog::PatchSearchProgress& progress) {
-				PostToGSThread([ticket, large_database, progress]() { OnSearchProgress(ticket, progress, large_database); });
+				MTGS::RunOnGSThread([ticket, large_database, progress]() { OnSearchProgress(ticket, progress, large_database); });
 			},
 			[ticket, cheats_page, large_database](Catalog::PatchSearchResult result) {
-				PostToGSThread([ticket, cheats_page, large_database, result = std::move(result)]() mutable {
+				MTGS::RunOnGSThread([ticket, cheats_page, large_database, result = std::move(result)]() mutable {
 					OnSearchDone(ticket, cheats_page, large_database, std::move(result));
 				});
 			});
 	}
 
-	// PatchRepo::Install edited the game's settings file on disk. The settings interface this page
-	// holds open has its own copy of that file, and the next save would write the copy back over the
-	// names the install just added, so read it again and rebuild the lists the page shows.
+	// PatchRepo::Install edited the game's settings file on disk: read it again and rebuild the lists the page shows.
 	void ReloadEditedGameSettings()
 	{
 		if (!s_game_settings_interface || !s_game_settings_entry)
@@ -392,7 +380,7 @@ namespace
 
 		const GameList::Entry& entry = *s_game_settings_entry;
 		auto lock = Host::GetSettingsLock();
-		s_game_settings_interface->Load();
+		ReloadGameSettings();
 		PopulatePatchesAndCheatsList((entry.type != GameList::EntryType::ELF) ? std::string_view(entry.serial) : std::string_view(), entry.crc);
 	}
 
@@ -488,8 +476,12 @@ namespace
 		Host::RunOnCPUThread(
 			[repo, ticket, cheats_page, request = std::move(request), indices = std::move(indices)]() mutable {
 				Catalog::PatchInstallResult result = repo->Install(request);
-				PostToGSThread([ticket, cheats_page, indices = std::move(indices), result = std::move(result)]() mutable {
-					OnInstallDone(ticket, cheats_page, std::move(indices), std::move(result));
+				// Install() queues the running game's patch reload on this thread. OnInstallDone() says that the game has
+				// reloaded, so it is posted from a task queued behind the reload, not from here.
+				Host::RunOnCPUThread([ticket, cheats_page, indices = std::move(indices), result = std::move(result)]() mutable {
+					MTGS::RunOnGSThread([ticket, cheats_page, indices = std::move(indices), result = std::move(result)]() mutable {
+						OnInstallDone(ticket, cheats_page, std::move(indices), std::move(result));
+					});
 				});
 			});
 	}

@@ -107,8 +107,7 @@ fun TouchControlsOverlay() {
     // known). Placed before the early-returns below so it fires regardless of
     // overlay visibility; keyed on the serial so it only re-applies on a change.
     // Prefer the launch-time serial (MainActivityRuntime.currentGame is set in launchGame BEFORE
-    // the VM starts) so the per-game profile applies from the first frame, not only
-    // after the pause overlay opens (which is what populated InGameOverlay.currentSerial).
+    // the VM starts) so the per-game profile applies from the first frame.
     // Re-key on eState so it re-applies on the STOPPED->RUNNING transition.
     val gameSerial = MainActivityRuntime.currentGame.value?.serial?.takeIf { it.isNotEmpty() }
         ?: InGameOverlay.currentSerial.value
@@ -2638,6 +2637,19 @@ private fun EditAdornment(id: TouchButtonId? = null) {
 
 @Composable
 private fun EditToolbar(modifier: Modifier = Modifier) {
+    val resetRequested = remember { mutableStateOf(false) }
+    if (resetRequested.value) {
+        val running = MainActivityRuntime.eState.value == EmuState.RUNNING || MainActivityRuntime.eState.value == EmuState.PAUSED
+        val scope = str(if (running) "touch.editor.scopeGame" else "touch.editor.scopeGlobal")
+        com.armsx2.ui.common.ConfirmOverlay(
+            title = str("action.reset"),
+            message = str("controls.resetTouchConfirm").format(scope),
+            onConfirm = { resetRequested.value = false; TouchControls.resetActiveToDefault() },
+            onDismiss = { resetRequested.value = false },
+            destructive = true,
+            idPrefix = "touch-layout-reset",
+        )
+    }
     Column(
         modifier = modifier
             // The grip row fills the width, so without a cap the panel was always as wide as the
@@ -2752,14 +2764,7 @@ private fun EditToolbar(modifier: Modifier = Modifier) {
                 TouchControls.discardEdits()
                 TouchControls.exitEditMode()
             }
-            ToolbarChip(str("action.reset")) {
-                TouchControls.resetActiveToDefault()
-                // Only clear a per-game key when a VM is actually running. From
-                // the library this is a Global Default edit; resolving a serial
-                // off the (possibly stale) MainActivityRuntime.currentGame would wrongly delete
-                // the last-played game's per-serial layout.
-                TouchControls.clearGameLayoutIfRunning()
-            }
+            ToolbarChip(str("action.reset")) { resetRequested.value = true }
             ToolbarChip(str("touch.editor.profiles")) { TouchControls.profileDialogOpen.value = true }
             ToolbarChip(if (TouchControls.faceMultiTouch.value) str("touch.editor.multiTouchOn") else str("touch.editor.multiTouchOff")) {
                 TouchControls.setFaceMultiTouch(!TouchControls.faceMultiTouch.value)
@@ -2788,17 +2793,21 @@ private fun EditToolbar(modifier: Modifier = Modifier) {
             ToolbarChip(if (TouchControls.stickTapClick.value) str("touch.editor.stickTapOn") else str("touch.editor.stickTapOff")) {
                 TouchControls.setStickTapClick(!TouchControls.stickTapClick.value)
             }
-            ToolbarChip(if (TouchControls.fullHalfSticks.value) str("touch.editor.fullHalfSticksOn") else str("touch.editor.fullHalfSticksOff")) {
-                TouchControls.setFullHalfSticks(!TouchControls.fullHalfSticks.value)
+            val halfMode = when {
+                !TouchControls.fullHalfSticks.value -> 0
+                TouchControls.fullHalfKeepLeftStick.value -> 1
+                else -> 2
             }
-            // Only meaningful with half-screen sticks on: keep the normal left stick on screen and
-            // make only the right half a stick.
-            if (TouchControls.fullHalfSticks.value) {
-                ToolbarChip(
-                    if (TouchControls.fullHalfKeepLeftStick.value) str("touch.editor.keepLeftStickOn")
-                    else str("touch.editor.keepLeftStickOff"),
-                ) {
-                    TouchControls.setFullHalfKeepLeftStick(!TouchControls.fullHalfKeepLeftStick.value)
+            val halfLabel = when (halfMode) {
+                0 -> str("controls.halfSticksOff")
+                1 -> str("controls.halfSticksRight")
+                else -> str("controls.halfSticksBoth")
+            }
+            ToolbarChip(halfLabel) {
+                when (halfMode) {
+                    0 -> { TouchControls.setFullHalfKeepLeftStick(true); TouchControls.setFullHalfSticks(true) }
+                    1 -> TouchControls.setFullHalfKeepLeftStick(false)
+                    else -> TouchControls.setFullHalfSticks(false)
                 }
             }
             // Snap-to-grid: aligns dragged widgets to a square grid so buttons line up cleanly.
@@ -3036,7 +3045,30 @@ private fun PanelSizeButton(label: String, onClick: () -> Unit) {
 
 @Composable
 private fun ProfilePicker(onDismiss: () -> Unit) {
+    val deleteRequested = remember { mutableStateOf<String?>(null) }
+    deleteRequested.value?.let { name ->
+        com.armsx2.ui.common.ConfirmOverlay(
+            title = str("action.delete"),
+            message = str("controls.deleteProfileConfirm").format(name),
+            onConfirm = { deleteRequested.value = null; TouchControls.deleteProfile(name) },
+            onDismiss = { deleteRequested.value = null },
+            destructive = true,
+            idPrefix = "touch-profile-delete",
+        )
+    }
     var newName by remember { mutableStateOf("") }
+    val replaceRequested = remember { mutableStateOf<String?>(null) }
+    fun save(name: String) {
+        TouchControls.saveAsNewProfile(name)
+        newName = ""
+    }
+    replaceRequested.value?.let { name ->
+        com.armsx2.ui.common.ReplaceProfileOverlay(
+            name, "touch-profile-replace",
+            onConfirm = { replaceRequested.value = null; save(name) },
+            onDismiss = { replaceRequested.value = null },
+        )
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -3103,7 +3135,7 @@ private fun ProfilePicker(onDismiss: () -> Unit) {
                             color = Color(0xFFFF6B6B),
                             fontSize = 11.sp,
                             modifier = Modifier
-                                .clickable { TouchControls.deleteProfile(p.name) }
+                                .clickable { deleteRequested.value = p.name }
                                 .padding(horizontal = 6.dp),
                         )
                     }
@@ -3134,8 +3166,8 @@ private fun ProfilePicker(onDismiss: () -> Unit) {
                         .clip(RoundedCornerShape(6.dp))
                         .background(Colors.pasx2_blue)
                         .clickable(enabled = newName.isNotBlank()) {
-                            TouchControls.saveAsNewProfile(newName)
-                            newName = ""
+                            if (TouchControls.isProfileNameTaken(newName)) replaceRequested.value = newName.trim()
+                            else save(newName)
                         }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {

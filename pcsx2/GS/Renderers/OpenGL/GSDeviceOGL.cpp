@@ -639,7 +639,6 @@ bool GSDeviceOGL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 			m_present[i].RegisterUniform("u_rcp_target_resolution");
 			m_present[i].RegisterUniform("u_source_resolution");
 			m_present[i].RegisterUniform("u_rcp_source_resolution");
-			m_present[i].RegisterUniform("u_time");
 		}
 	}
 
@@ -821,55 +820,8 @@ bool GSDeviceOGL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 	return true;
 }
 
-bool GSDeviceOGL::AbandonContext(bool still_valid)
+void GSDeviceOGL::Destroy()
 {
-	// Runs on: the GS thread, through MTGS::RunOnGSThread, because the context
-	// being given up is current on that thread and nowhere else.
-	if (!m_gl_context)
-		return false;
-	if (m_gl_context->IsAbandoned())
-		return m_context_released;
-
-	// Nothing more goes to the frontend: the context its present path publishes
-	// into is the one going away. Cleared here rather than by the caller
-	// because this is the GS thread, which is the thread that reads it.
-	GLLibretro::Deactivate();
-	GLLibretro::AbortPacing();
-
-	if (still_valid)
-	{
-		// Retire what is already queued while the context can still run it,
-		// then free everything this device built on it. That has to happen here
-		// rather than at Destroy(): this is the last moment a context is
-		// current to delete through, and the frontend finishes by terminating
-		// the display those objects belong to, so a later teardown would be
-		// glDelete* into a driver with no context to delete from.
-		glFinish();
-		DestroyDeviceObjects();
-		m_gl_context->DoneCurrent();
-		m_context_released = true;
-	}
-	else
-	{
-		// The display is already gone, so the ordinary unbind - which needs it -
-		// is the call that hangs inside the driver. Ask the platform whether it
-		// has any way to let go from here; on EGL it has none.
-		m_context_released = m_gl_context->ReleaseThread();
-	}
-
-	m_gl_context->Abandon();
-	return m_context_released;
-}
-
-// Everything this device owns in the GL context, freed in one place so that both
-// the ordinary teardown and the context-loss one delete through a live context.
-// Runs once: whichever of the two gets here first does the work.
-void GSDeviceOGL::DestroyDeviceObjects()
-{
-	if (m_objects_destroyed)
-		return;
-	m_objects_destroyed = true;
-
 #ifdef __ANDROID__
 	GSRemotePlay::g_renderer_captures.store(false, std::memory_order_release);
 	// With the context still there to delete through, as everything below.
@@ -877,6 +829,7 @@ void GSDeviceOGL::DestroyDeviceObjects()
 		RemotePlayRelease();
 #endif
 
+	// Frees GL objects, so it has to run before the context is dropped below.
 	DestroyShaderChain();
 
 	GSDevice::Destroy();
@@ -886,21 +839,8 @@ void GSDeviceOGL::DestroyDeviceObjects()
 		DestroyTimestampQueries();
 		DestroyPipelineStatisticsQueries();
 		DestroyResources();
-	}
-}
 
-void GSDeviceOGL::Destroy()
-{
-	// On the context-loss path this is already done - it happened at the
-	// abandon, while there was still a context to delete through - and what is
-	// left here is the context object itself. The unbind is for the live case
-	// only: the abandoned one has no display behind it any more.
-	DestroyDeviceObjects();
-
-	if (m_gl_context)
-	{
-		if (!m_gl_context->IsAbandoned())
-			m_gl_context->DoneCurrent();
+		m_gl_context->DoneCurrent();
 		m_gl_context.reset();
 	}
 }
@@ -2917,15 +2857,14 @@ void GSDeviceOGL::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTextu
 	DrawStretchRect(sRect, dRect, dTex->GetSize());
 }
 
-void GSDeviceOGL::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, PresentShader shader, float shaderTime, Filter filter)
+void GSDeviceOGL::PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect, PresentShader shader, Filter filter)
 {
 	CommitClear(sTex, true);
 
-	const GSVector2i ds(dTex ? dTex->GetSize() : GSVector2i(GetWindowWidth(), GetWindowHeight()));
+	const GSVector2i ds(GetWindowSize());
 	DisplayConstantBuffer cb;
 	cb.SetSource(sRect, sTex->GetSize());
 	cb.SetTarget(dRect, ds);
-	cb.SetTime(shaderTime);
 
 	GLProgram& prog = m_present[static_cast<int>(shader)];
 	prog.Bind();
@@ -2937,7 +2876,6 @@ void GSDeviceOGL::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture
 	prog.Uniform2fv(5, &cb.RcpTargetResolution.x);
 	prog.Uniform2fv(6, &cb.SourceResolution.x);
 	prog.Uniform2fv(7, &cb.RcpSourceResolution.x);
-	prog.Uniform1f(8, cb.TimeAndPad.x);
 
 	OMSetDepthStencilState(m_convert.dss);
 	OMSetBlendState(false);
@@ -3660,16 +3598,6 @@ void GSDeviceOGL::PSSetSamplerState(GLuint ss)
 	{
 		GLState::ps_ss = ss;
 		glBindSampler(0, ss);
-	}
-}
-
-void GSDeviceOGL::ClearSamplerCache()
-{
-	glDeleteSamplers(std::size(m_ps_ss), m_ps_ss);
-
-	for (u32 key = 0; key < std::size(m_ps_ss); key++)
-	{
-		m_ps_ss[key] = CreateSampler(PSSamplerSelector(key));
 	}
 }
 

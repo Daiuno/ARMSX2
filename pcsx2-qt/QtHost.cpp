@@ -53,6 +53,7 @@
 #include "common/StringUtil.h"
 #include "common/Timer.h"
 
+#include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QMessageBox>
@@ -417,11 +418,8 @@ void EmuThread::run()
 
 			case VMState::Running:
 				m_event_loop->processEvents(QEventLoop::AllEvents);
-				VMManager::Execute();
-				continue;
-
-			case VMState::Resetting:
-				VMManager::Reset();
+				if (VMManager::GetState() == VMState::Running)
+					VMManager::Execute();
 				continue;
 
 			case VMState::Stopping:
@@ -1249,7 +1247,7 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false 
 
 void Host::RunOnGSThread(std::function<void()> function)
 {
-	RunOnCPUThread([fn = std::move(function)] { MTGS::RunOnGSThread(std::move(fn)); });
+	MTGS::RunOnGSThread(std::move(function));
 }
 
 void Host::RefreshGameListAsync(bool invalidate_cache)
@@ -1556,7 +1554,12 @@ std::string QtHost::GetRuntimeDownloadedResourceURL(std::string_view name)
 
 void QtHost::NoteGameSettingEdited(SettingsInterface* sif, const char* section, const char* key)
 {
-	AutoTune::DisableForManualChange(*sif, section, key, Host::GetBaseBoolSettingValue("EmuCore", "AutoTune", false));
+	AutoTune::NoteManualEdit(*static_cast<INISettingsInterface*>(sif), section, key, Host::GetBaseBoolSettingValue("EmuCore", "AutoTune", false));
+}
+
+bool QtHost::RereadGameSettings(SettingsInterface* sif)
+{
+	return static_cast<INISettingsInterface*>(sif)->Reload();
 }
 
 bool QtHost::SaveGameSettings(SettingsInterface* sif, bool delete_if_empty)
@@ -2554,7 +2557,13 @@ int main(int argc, char* argv[])
 	if (!s_batch_mode)
 		g_main_window->refreshGameList(false, false);
 	else
+	{
 		GameList::Refresh(false, true);
+
+		// Big Picture looks for missing covers when no game runs. With a game to boot, that is only as the program ends.
+		if (!autoboot)
+			FullscreenUI::OnGameListRefreshed();
+	}
 
 	// Don't bother showing the window in no-gui mode.
 	if (!s_nogui_mode)
@@ -2596,6 +2605,8 @@ int main(int argc, char* argv[])
 shutdown_and_exit:
 	// Shutting down.
 	EmuThread::stop();
+	// An achievements login that is still on its way uses the main window and the settings.
+	QThreadPool::globalInstance()->waitForDone();
 	if (g_main_window)
 	{
 		g_main_window->close();

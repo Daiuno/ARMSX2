@@ -64,9 +64,12 @@
 #include "common/StringUtil.h"
 #include "common/Threading.h"
 
+#include "Session.h"
+
 #include "pcsx2/PrecompiledHeader.h"
 
 #include "pcsx2/Achievements.h"
+#include "pcsx2/Arcade/ArcadeInput.h"
 #include "pcsx2/CDVD/CDVDcommon.h"
 #include "pcsx2/Catalog/DriverPacks.h"
 #include "pcsx2/GS.h"
@@ -82,6 +85,7 @@
 #include "pcsx2/MTGS.h"
 #include "pcsx2/PerformanceMetrics.h"
 #include "pcsx2/SIO/Pad/Pad.h"
+#include "pcsx2/SIO/Sio.h"
 #include "pcsx2/VMManager.h"
 #ifdef ENABLE_OPENGL
 #include "pcsx2/GS/Renderers/OpenGL/GLContext.h"
@@ -97,6 +101,9 @@ namespace Pcsx2SDL
 	static std::optional<WindowInfo> BuildWindowInfo();
 	static void CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui, std::atomic<int>* ret);
 	static void DrainCPUThreadQueue();
+	static void ShutdownVM();
+	static bool OpenBigPicture();
+	static bool OpenResumePrompt(const VMBootParameters& params);
 	static void StopGameListRefreshThread();
 } // namespace Pcsx2SDL
 
@@ -104,8 +111,25 @@ namespace Pcsx2SDL
 static std::unique_ptr<INISettingsInterface> s_base_settings;
 static std::unique_ptr<INISettingsInterface> s_secrets_settings;
 
+// Which buttons the first pad has when this start made the settings.
+static SDLFrontend::FirstPad s_first_pad;
+
 // Shutdown signal from SIGTERM/SIGINT or VM exit.
 static std::atomic<bool> s_shutdown_requested{false};
+
+// Whether the game that is stopping leaves a resume state.
+static SDLFrontend::StopRequest s_stop_request;
+
+// How a stop waits for a game that writes its memory card. CPU thread.
+static SDLFrontend::CardWait s_card_wait;
+
+// The program ends although the player has paused the game during that wait: the system asks for it, or the player, who
+// was told that what is not saved is lost.
+static std::atomic<bool> s_exit_while_paused{false};
+
+// The Shut Down Virtual Machine hotkey was pressed while the game wrote its memory card: the stop follows the save.
+// The value is the answer for s_stop_request. CPU thread.
+static std::optional<bool> s_hotkey_stop;
 
 // Display mode requested via --fullscreen-mode (0 = let the renderer pick the
 // display's preferred mode).
@@ -148,11 +172,12 @@ static std::atomic<std::thread::id> s_cpu_thread_id{};
 // Host::RefreshGameListAsync.
 //
 // GameList::Refresh holds the CDVD lock for the whole scan, and
-// VMManager::Initialize fails if it cannot take that lock, so no scan may be
-// running when a game boots. Initialize calls Host::CancelGameListRefresh
-// first: that sets s_gamelist_cancel, which the scan polls between files, and
-// waits for the thread to end. It also blocks new scans until
-// Host::OnVMDestroyed, because the VM holds the lock from then on.
+// VMManager::Initialize waits only a few seconds for that lock before it
+// fails, so no scan may be running when a game boots. Initialize calls
+// Host::CancelGameListRefresh first: that sets s_gamelist_cancel, which the
+// scan polls between files, and waits for the thread to end. It also blocks
+// new scans until Host::OnVMDestroyed, because the VM holds the lock from then
+// on.
 //
 // RefreshGameListAsync never waits for the scan thread. Big Picture calls it
 // with the GameList lock held and the scan thread needs that lock to add
@@ -165,7 +190,7 @@ static bool s_gamelist_scanning = false; // the scan thread has not finished
 static bool s_gamelist_rescan = false; // a request arrived during the scan
 static bool s_gamelist_rescan_invalidate = false;
 static bool s_gamelist_blocked = false; // a game is booting or running, or we are exiting
-static bool s_gamelist_rescan_after_vm = false; // a scan was cut short or refused while blocked
+static bool s_gamelist_rescan_after_vm = false; // a scan was cut short, refused while blocked, or left for a failed boot
 static std::atomic<bool> s_gamelist_cancel{false};
 
 //////////////////////////////////////////////////////////////////////////
@@ -220,6 +245,7 @@ bool Pcsx2SDL::InitializeConfig()
 	{
 		Console.WriteLnFmt("Initialising fresh config at {}.", ini_path);
 		VMManager::SetDefaultSettings(*s_base_settings, true, true, true, true, true);
+		s_first_pad.SettingsMade();
 	}
 
 	// A file from before a default changed is moved to the new default once; the Save below writes it. A file just
@@ -234,23 +260,9 @@ bool Pcsx2SDL::InitializeConfig()
 	if (FileSystem::FileExists(secrets_path.c_str()))
 		s_secrets_settings->Load();
 
-	// Apply handheld-frontend defaults. These override anything the INI
-	// might have for fields that don't make sense without a desktop:
-	//  - Vulkan renderer (only one with VK_KHR_display direct-display path).
-	//  - Fullscreen always (no window manager to support windowed mode).
-	//  - SDL audio + SDL gamepad input (no Qt-coupled keyboard input layer).
 	{
 		auto lock = Host::GetSettingsLock();
-		s_base_settings->SetBoolValue("InputSources", "SDL", true);
-		// Don't disable user-set values they may have customised — only fill
-		// in missing defaults for first-run.
-		if (!s_base_settings->ContainsValue("EmuCore/GS", "Renderer"))
-			s_base_settings->SetIntValue("EmuCore/GS", "Renderer",
-				static_cast<int>(GSRendererType::VK));
-		if (!s_base_settings->ContainsValue("SPU2/Output", "OutputModule"))
-			s_base_settings->SetStringValue("SPU2/Output", "OutputModule", "sdl");
-		if (!s_base_settings->ContainsValue("EmuCore/GS", "FullscreenMode"))
-			s_base_settings->SetBoolValue("EmuCore/GS", "FullscreenMode", true);
+		SDLFrontend::ApplyFrontendSettings(*s_base_settings);
 	}
 
 	// Persist any first-run defaults so the user can hand-edit
@@ -270,26 +282,6 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 #define ARG(s) (!std::strcmp(argv[i], s))
 #define ARG_PARAM(s) (!std::strcmp(argv[i], s) && (i + 1) < argc)
 
-		if (ARG("--help") || ARG("-h"))
-		{
-			std::fprintf(stderr, "PCSX2 SDL frontend %s\n", GIT_REV);
-			std::fprintf(stderr, "Usage: %s [options] <iso-path>\n\n", argv[0]);
-			std::fprintf(stderr, "  --fullscreen-mode WxH    Request a specific display mode\n");
-			std::fprintf(stderr, "                           (default: monitor's preferred mode)\n");
-			std::fprintf(stderr, "  --headless WxH           No display: render to an offscreen WxH image (for PINE UIScreenshot)\n");
-			std::fprintf(stderr, "  -bigpicture              Start in Big Picture when no disc is given\n");
-			std::fprintf(stderr, "  --bios-only              Boot the BIOS without loading a disc\n");
-			std::fprintf(stderr, "  --state-from-file PATH   Resume from a save state file\n");
-			std::fprintf(stderr, "  --no-fast-boot           Skip fast boot (run full BIOS animation)\n");
-			std::fprintf(stderr, "  -h, --help               Show this help and exit\n");
-			std::fprintf(stderr, "  --version                Show version and exit\n");
-			return false;
-		}
-		if (ARG("--version"))
-		{
-			std::fprintf(stderr, "PCSX2 SDL frontend %s\n", GIT_REV);
-			return false;
-		}
 		if (ARG_PARAM("--fullscreen-mode"))
 		{
 			const char* mode = argv[++i];
@@ -367,8 +359,6 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 	// (the default for this frontend; see Host::SetDefaultUISettings).
 	// The decision happens in main() after settings are loaded.
 
-	if (!params.fast_boot.has_value())
-		params.fast_boot = true;
 	if (!params.fullscreen.has_value())
 		params.fullscreen = true;
 
@@ -379,6 +369,7 @@ static void HandleSignal(int)
 {
 	// The CPU thread handles the request at the next input poll or idle wakeup.
 	static_assert(std::atomic<bool>::is_always_lock_free);
+	s_exit_while_paused.store(true, std::memory_order_release);
 	s_shutdown_requested.store(true, std::memory_order_release);
 }
 
@@ -620,6 +611,7 @@ void Host::CommitBaseSettingChanges()
 {
 	if (!s_base_settings)
 		return;
+	auto lock = Host::GetSettingsLock();
 	Error err;
 	if (!s_base_settings->Save(&err))
 		Console.ErrorFmt("Failed to save settings: {}", err.GetDescription());
@@ -635,10 +627,36 @@ void Host::CheckForSettingsChanges(const Pcsx2Config& old_config)
 {
 }
 
+// The buttons of the first connected controller whose layout SDL knows, as Big Picture's Automatic Mapping finds them. Empty
+// without one. CPU thread, which reads the controllers.
+static InputManager::GenericInputBindingMapping MapFirstController()
+{
+	for (const auto& [device, name] : InputManager::EnumerateDevices())
+	{
+		if (!device.starts_with("SDL-"))
+			continue; // the keyboard and the mouse are listed too, though this frontend has neither
+		if (InputManager::GenericInputBindingMapping mapping = InputManager::GetGenericBindingMapping(device); !mapping.empty())
+			return mapping;
+	}
+	return {};
+}
+
 bool Host::RequestResetSettings(bool folders, bool core, bool controllers, bool hotkeys, bool ui)
 {
-	// FullscreenUI will trigger this; no UI is wired to drive it yet.
-	return false;
+	const InputManager::GenericInputBindingMapping controller =
+		controllers ? MapFirstController() : InputManager::GenericInputBindingMapping();
+	{
+		auto lock = Host::GetSettingsLock();
+		SDLFrontend::ResetSettings(*s_base_settings, folders, core, controllers, hotkeys, ui, controller);
+	}
+	Host::CommitBaseSettingChanges();
+
+	Host::RunOnCPUThread([folders]() {
+		VMManager::ApplySettings();
+		if (folders)
+			VMManager::Internal::UpdateEmuFolders();
+	});
+	return true;
 }
 
 void Host::SetDefaultUISettings(SettingsInterface& si)
@@ -704,6 +722,15 @@ std::optional<WindowInfo> Host::GetTopLevelWindowInfo()
 void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
 {
 	INFO_LOG("Input device connected: {} ({})", identifier, device_name);
+
+	const InputManager::GenericInputBindingMapping buttons = InputManager::GetGenericBindingMapping(identifier);
+	{
+		auto lock = Host::GetSettingsLock();
+		if (!s_first_pad.ControllerConnected(*s_base_settings, buttons))
+			return;
+	}
+	Host::CommitBaseSettingChanges();
+	VMManager::ReloadInputBindings(true);
 }
 
 void Host::OnInputDeviceDisconnected(const InputBindingKey key, const std::string_view identifier)
@@ -748,8 +775,8 @@ void Host::OnVMStarted()
 
 void Host::OnVMDestroyed()
 {
-	// The CDVD lock is free again. Redo a scan that the game start cut short, so Big Picture does not come back to a
-	// partial list.
+	// The CDVD lock is free again. Redo a scan that the game start cut short, or do the one that OpenResumePrompt() left,
+	// so Big Picture does not come back to a partial or empty list.
 	bool rescan;
 	{
 		std::lock_guard<std::mutex> lock(s_gamelist_lock);
@@ -808,11 +835,28 @@ void Pcsx2SDL::DrainCPUThreadQueue()
 	}
 }
 
+// Whether a stop by a signal or a hotkey, asked for now or before, waits for the game to finish its save. CPU thread.
+static bool StopWaitsForMemoryCard()
+{
+	using State = SDLFrontend::CardWait::State;
+	const State before = s_card_wait.GetState();
+	const bool running = (VMManager::GetState() == VMState::Running);
+	const State state = s_card_wait.Update(MemcardBusy::IsWriting(), running, !s_exit_while_paused.load(std::memory_order_acquire),
+		SDLFrontend::CardWait::Clock::now());
+	if (state != before && state != State::None)
+		MTGS::RunOnGSThread([state]() { SDLFrontend::ShowCardWait(state); });
+	return state != State::None;
+}
+
 void Host::PumpMessagesOnCPUThread()
 {
-	// Honour SIGTERM / SIGINT picked up by the signal handler.
-	if (s_shutdown_requested.load(std::memory_order_acquire) && VMManager::HasValidVM())
+	const bool stop = s_hotkey_stop.has_value() || s_shutdown_requested.load(std::memory_order_acquire);
+	if (stop && VMManager::HasValidVM() && !StopWaitsForMemoryCard())
+	{
+		if (s_hotkey_stop.has_value())
+			s_stop_request.Ask(s_hotkey_stop.value());
 		VMManager::SetState(VMState::Stopping);
+	}
 
 	Pcsx2SDL::DrainCPUThreadQueue();
 }
@@ -892,6 +936,8 @@ static void GameListScanThreadMain(bool invalidate_cache)
 		std::lock_guard<std::mutex> lock(s_gamelist_lock);
 		if (!s_gamelist_rescan)
 		{
+			if (!s_gamelist_cancel.load(std::memory_order_acquire))
+				FullscreenUI::OnGameListRefreshed();
 			s_gamelist_scanning = false;
 			s_gamelist_idle_cv.notify_all();
 			return;
@@ -972,9 +1018,10 @@ void Host::SetFullscreen(bool enabled)
 
 void Host::RequestExitApplication(bool allow_confirm)
 {
+	// PumpMessagesOnCPUThread() stops the game.
+	if (!allow_confirm)
+		s_exit_while_paused.store(true, std::memory_order_release);
 	s_shutdown_requested.store(true, std::memory_order_release);
-	if (VMManager::HasValidVM())
-		VMManager::SetState(VMState::Stopping);
 }
 
 void Host::RequestExitBigPicture()
@@ -985,6 +1032,18 @@ void Host::RequestExitBigPicture()
 
 void Host::RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool default_save_state)
 {
+	if (!VMManager::HasValidVM())
+		return;
+
+	const bool save_state = allow_save_state && default_save_state;
+	// Only the hotkey allows a question. The other callers have asked it themselves (Big Picture) or want none.
+	if (allow_confirm && StopWaitsForMemoryCard())
+	{
+		s_hotkey_stop = save_state;
+		return;
+	}
+
+	s_stop_request.Ask(save_state);
 	VMManager::SetState(VMState::Stopping);
 }
 
@@ -1061,17 +1120,7 @@ s32 Host::Internal::GetTranslatedStringImpl(
 
 std::string Host::TranslatePluralToString(const char* context, const char* msg, const char* disambiguation, int count)
 {
-	TinyString count_str = TinyString::from_format("{}", count);
-
-	std::string ret(msg);
-	for (;;)
-	{
-		std::string::size_type pos = ret.find("%n");
-		if (pos == std::string::npos)
-			break;
-		ret.replace(pos, 2, count_str.view());
-	}
-	return ret;
+	return Host::Internal::FormatPluralString(msg, count);
 }
 
 std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::string_view str)
@@ -1095,6 +1144,68 @@ END_HOTKEY_LIST()
 //////////////////////////////////////////////////////////////////////////
 // CPU thread + main
 //////////////////////////////////////////////////////////////////////////
+
+void Pcsx2SDL::ShutdownVM()
+{
+	// When the program ends with the game, the display closes with it too. Big Picture would go back to its main menu,
+	// where nothing reads the pad any more.
+	const bool program_ends = s_shutdown_requested.load(std::memory_order_acquire);
+	if (program_ends)
+		MTGS::SetRunIdle(false);
+
+	s_hotkey_stop.reset();
+	s_card_wait = {};
+	MTGS::RunOnGSThread([]() { SDLFrontend::ShowCardWait(SDLFrontend::CardWait::State::None); });
+	const bool has_game = VMManager::GetDiscCRC() != 0 || ArcadeInput::IsActive(); // an arcade game has no CRC
+	VMManager::Shutdown(s_stop_request.Take(EmuConfig.SaveStateOnShutdown, has_game));
+
+	if (program_ends)
+		MTGS::WaitForClose();
+
+	// The resume state is written on a thread of its own. Input is read on this thread, so waiting here keeps the player
+	// from picking the game again before Big Picture can find the state.
+	VMManager::WaitForSaveStateFlush();
+}
+
+// Opens the display with Big Picture on it, with no game running.
+bool Pcsx2SDL::OpenBigPicture()
+{
+	ImGuiManager::InitializeFullscreenUI();
+	if (!MTGS::WaitForOpen())
+		return false;
+
+	MTGS::SetRunIdle(true);
+	return true;
+}
+
+// A disc on the command line whose game has a resume state: Big Picture asks whether to load it, then boots the game itself.
+// Returns false when there is nothing to ask or no way to, and the caller boots the disc.
+bool Pcsx2SDL::OpenResumePrompt(const VMBootParameters& params)
+{
+	std::string serial;
+	u32 crc = 0;
+	// Without a display nobody could see the question or answer it.
+	if (s_headless || !SDLFrontend::AsksToResume(params) ||
+		!GameList::GetSerialAndCRCForFilename(params.filename.c_str(), &serial, &crc) ||
+		!VMManager::HasSaveStateInSlot(serial.c_str(), crc, -1) || !OpenBigPicture())
+	{
+		return false;
+	}
+
+	bool opened = false;
+	MTGS::RunOnGSThread(
+		[&]() { opened = FullscreenUI::OpenResumePrompt(params.filename, serial, crc, params.fast_boot); });
+	MTGS::WaitGS(false);
+
+	// A scan now would hold up the game. Big Picture stays open without one when the game does not boot, so
+	// Host::OnVMDestroyed() starts it then. It starts none when the program ends with the game.
+	if (opened)
+	{
+		std::lock_guard<std::mutex> lock(s_gamelist_lock);
+		s_gamelist_rescan_after_vm = true;
+	}
+	return opened;
+}
 
 void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui, std::atomic<int>* ret)
 {
@@ -1126,14 +1237,12 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 	// visible before the user selects a game.
 	if (start_in_fsui)
 	{
-		ImGuiManager::InitializeFullscreenUI();
-		if (!MTGS::WaitForOpen())
+		if (!OpenBigPicture())
 		{
 			Console.Error("Failed to open MTGS for FullscreenUI startup.");
 			VMManager::Internal::CPUThreadShutdown();
 			return;
 		}
-		MTGS::SetRunIdle(true);
 
 		// Scan once at startup, as the Qt frontend does: without it the game picker opens on an empty list until
 		// the user asks for a refresh. Incremental (the cache is kept), on the background thread.
@@ -1143,21 +1252,20 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 	// The "initial" boot is the ISO/state passed on the CLI. When launching
 	// straight into FullscreenUI instead, this stays empty and the user picks
 	// a game from the game-list page (which queues a VMManager::Initialize
-	// call back via Host::RunOnCPUThread).
+	// call back via Host::RunOnCPUThread). The answer to the resume prompt boots the same way.
 	std::optional<VMBootParameters> pending_boot;
-	if (!start_in_fsui)
+	if (!start_in_fsui && !OpenResumePrompt(initial_params))
 		pending_boot = std::move(initial_params);
 
 	bool clean_shutdown = true;
 
-	// Main CPU thread state-machine loop. Exits on shutdown_requested OR on
-	// VM shutdown when no FullscreenUI session is active to fall back to.
-	while (!s_shutdown_requested.load(std::memory_order_acquire))
+	// Main CPU thread state-machine loop. Exits on shutdown_requested, once the game has stopped.
+	while (!s_shutdown_requested.load(std::memory_order_acquire) || VMManager::HasValidVM())
 	{
-		// Drain RunOnCPUThread callbacks (also done inside Execute via
-		// PumpMessagesOnCPUThread, but must be drained in the no-VM idle
-		// state too).
-		Pcsx2SDL::DrainCPUThreadQueue();
+		// Stop the game if that was asked for, and drain RunOnCPUThread
+		// callbacks. Execute does this too, but it is not running in the
+		// no-VM idle state or while the game is paused.
+		Host::PumpMessagesOnCPUThread();
 
 		const VMState state = VMManager::GetState();
 		switch (state)
@@ -1170,13 +1278,11 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 				VMManager::Execute();
 				continue;
 
-			case VMState::Resetting:
-				VMManager::Reset();
-				continue;
-
 			case VMState::Stopping:
-				VMManager::Shutdown(false);
-				// After a clean shutdown, fall through to Shutdown / Paused.
+				// Only a start in Big Picture goes back to it. Any other start ends with its game.
+				if (!start_in_fsui)
+					s_shutdown_requested.store(true, std::memory_order_release);
+				Pcsx2SDL::ShutdownVM();
 				continue;
 
 			case VMState::Paused:
@@ -1200,15 +1306,7 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 					continue;
 				}
 
-				// The game has ended and there is no game list to return to, so exit. A paused VM is not ended:
-				// the pause menu is up, and the poll below lets the gamepad drive it and resume.
-				if (state == VMState::Shutdown && !start_in_fsui)
-				{
-					s_shutdown_requested.store(true, std::memory_order_release);
-					break;
-				}
-
-				// Paused or in the game list: pump input so the gamepad can drive the menus.
+				// Paused or in Big Picture: pump input so the gamepad can drive the menus.
 				// Qt does this from a background QTimer; here it has to run
 				// inline. Do it *outside* s_cpu_queue_lock — FSUI menu
 				// callbacks can call Host::RunOnCPUThread, which takes the
@@ -1229,12 +1327,11 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 		}
 	}
 
-	// Tear down in reverse order of setup. MTGS may already have been closed
-	// by VMManager::Shutdown if VMManager opened it; if opened for FSUI
-	// directly it will still be open here.
+	// Tear down in reverse order of setup. MTGS is still open here when Big
+	// Picture was up with no game running.
 	// An exit request can leave the loop before its Stopping case runs.
 	if (VMManager::HasValidVM() || VMManager::GetState() == VMState::Stopping)
-		VMManager::Shutdown(false);
+		Pcsx2SDL::ShutdownVM();
 	if (MTGS::IsOpen())
 	{
 		MTGS::SetRunIdle(false);
@@ -1263,7 +1360,7 @@ int main(int argc, char* argv[])
 			std::fprintf(stderr, "  --headless WxH           No display: render to an offscreen WxH image (for PINE UIScreenshot)\n");
 			std::fprintf(stderr, "  -bigpicture              Start in Big Picture when no disc is given\n");
 			std::fprintf(stderr, "  --bios-only              Boot the BIOS without loading a disc\n");
-			std::fprintf(stderr, "  --state-from-file PATH   Resume from a save state file\n");
+			std::fprintf(stderr, "  --state-from-file PATH   Resume from a save state file, with the disc of its game\n");
 			std::fprintf(stderr, "  --no-fast-boot           Skip fast boot (run full BIOS animation)\n");
 			std::fprintf(stderr, "  -h, --help               Show this help and exit\n");
 			std::fprintf(stderr, "  --version                Show version and exit\n");
@@ -1275,6 +1372,11 @@ int main(int argc, char* argv[])
 			return EXIT_SUCCESS;
 		}
 	}
+
+	// Before the settings are loaded, which also writes them: a mistyped option changes nothing.
+	VMBootParameters params;
+	if (!Pcsx2SDL::ParseCommandLineArgs(argc, argv, params))
+		return EXIT_FAILURE;
 
 	CrashHandler::Install();
 	Log::SetConsoleOutputLevel(LOGLEVEL_INFO);
@@ -1288,28 +1390,21 @@ int main(int argc, char* argv[])
 	// Selected GPU driver pack (Linux): must be in the environment before anything loads libvulkan.
 	DriverPacks::ApplyEnvironment();
 
-	VMBootParameters params;
-	if (!Pcsx2SDL::ParseCommandLineArgs(argc, argv, params))
-		return EXIT_FAILURE;
-
-	const bool have_boot_target = !params.filename.empty() || params.source_type.has_value();
-	bool start_in_fsui = false;
-	if (!have_boot_target)
+	const SDLFrontend::StartMode start = SDLFrontend::ChooseStart(
+		params, s_force_bigpicture || Host::GetBaseBoolSettingValue("UI", "StartBigPictureMode", true));
+	if (start == SDLFrontend::StartMode::StateWithoutDisc)
 	{
-		// No ISO supplied and no --bios-only — only valid if the
-		// StartBigPictureMode flag is set, in which case the frontend starts
-		// in the FullscreenUI game-picker.
-		if (s_force_bigpicture || Host::GetBaseBoolSettingValue("UI", "StartBigPictureMode", true))
-		{
-			start_in_fsui = true;
-		}
-		else
-		{
-			std::fprintf(stderr, "No ISO path supplied. Use --bios-only to boot the BIOS, "
-								 "or set UI/StartBigPictureMode=true in PCSX2.ini for the game-picker.\n");
-			return EXIT_FAILURE;
-		}
+		std::fprintf(stderr, "--state-from-file needs the disc of its game too: add the ISO path, "
+							 "or --bios-only for a state of the BIOS.\n");
+		return EXIT_FAILURE;
 	}
+	if (start == SDLFrontend::StartMode::Nothing)
+	{
+		std::fprintf(stderr, "No ISO path supplied. Use --bios-only to boot the BIOS, "
+							 "or set UI/StartBigPictureMode=true in PCSX2.ini for the game-picker.\n");
+		return EXIT_FAILURE;
+	}
+	const bool start_in_fsui = (start == SDLFrontend::StartMode::BigPicture);
 
 	if (s_headless)
 	{

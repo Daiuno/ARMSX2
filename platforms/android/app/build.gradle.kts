@@ -38,6 +38,7 @@ val armsx2MarchExtra = providers.gradleProperty("armsx2.marchExtra").orElse("")
 // DIAGNOSTIC ONLY (-Parmsx2.recTestHooks=true): compiles the EERecFallback opcode-group
 // interpreter bisect into the EE recompiler. Never set for a shipped build.
 val armsx2RecTestHooks = providers.gradleProperty("armsx2.recTestHooks").orElse("false")
+val armsx2PineDebugger = providers.gradleProperty("armsx2.pineDebugger").map { it.toBooleanStrict() }
 val armsx2ApplicationId = providers.gradleProperty("armsx2.applicationId").orElse("com.armsx2")
 // Distribution channel, baked into BuildConfig so the app knows which release stream it belongs to
 // without guessing from the version string. "nightly" builds ship a distinct applicationId and
@@ -86,12 +87,11 @@ if (armsx2SigningPropertiesFile.isFile && !armsx2PlaySigningReady) {
 // at <repo>/bin/resources — the same tree the desktop/Linux build ships via
 // pcsx2_copy_runtime_resources. Rather than commit a third drifting copy under
 // src/main/assets, generate the APK's assets/resources from it at build time.
-// The app copies assets/resources into the data folder for the core. Genuine
-// Android-only extras (patches.zip) stay committed under src/main/assets/resources
-// and AGP merges the roots.
+// The app copies assets/resources into the data folder for the core. Anything
+// Android-only goes under src/main/assets/resources, and AGP merges the roots.
 //
-// The GS shaders, the GameDB and the mobile GameDB overlay are compiled into the
-// core (ARMSX2_EMBED_RESOURCES), so they are left out here. GameIndex.yaml is
+// The GS shaders, the GameDB, the mobile GameDB overlay and patches.zip are compiled
+// into the core (ARMSX2_EMBED_RESOURCES), so they are left out here. GameIndex.yaml is
 // still packed, at the assets root where nothing copies it, for the app's own
 // reader (CoverRegionIndex).
 val generateSharedResources by tasks.registering(Sync::class) {
@@ -219,6 +219,7 @@ android {
                     // alone. Absent = Discord compiles out.
                     armsx2DiscordSdkDir?.let { arguments += "-DDISCORD_SDK_DIR=$it" }
                     arguments += "-DCMAKE_BUILD_TYPE=Release"
+                    armsx2PineDebugger.orNull?.let { arguments += "-DENABLE_PINE_DEBUGGER=$it" }
                     if (armsx2RecTestHooks.get() == "true")
                         arguments += "-DENABLE_RECOMPILER_TEST_HOOKS=ON"
                     // PGO (profile-guided optimization), opt-in via -Parmsx2.pgo:
@@ -262,6 +263,7 @@ android {
                     // alone. Absent = Discord compiles out.
                     armsx2DiscordSdkDir?.let { arguments += "-DDISCORD_SDK_DIR=$it" }
                     arguments += "-DCMAKE_BUILD_TYPE=Debug"
+                    armsx2PineDebugger.orNull?.let { arguments += "-DENABLE_PINE_DEBUGGER=$it" }
                     val march = armsx2March.get().let { if (it.isBlank()) "" else " -march=$it" } +
                         armsx2MarchExtra.get().let { if (it.isBlank()) "" else " $it" }
                     arguments += "-DCMAKE_C_FLAGS=-O3 -g$march"

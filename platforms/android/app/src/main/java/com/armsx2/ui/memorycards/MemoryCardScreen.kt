@@ -57,8 +57,9 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun MemoryCardScreen(onBack: () -> Unit, game: GameInfo? = null, viewModel: MemoryCardViewModel = viewModel()) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val state = viewModel.state.value
-    val serial = game?.serial?.takeIf { it.isNotBlank() }
+    val own = game?.takeIf { it.settingsKey != null }
     var createDialog by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<MemoryCardItem?>(null) }
     var backupsTarget by remember { mutableStateOf<MemoryCardItem?>(null) }
@@ -109,20 +110,27 @@ fun MemoryCardScreen(onBack: () -> Unit, game: GameInfo? = null, viewModel: Memo
                     // slot buttons were always global and the separate "This game" button was
                     // hardcoded to slot 1 — so "MC2 in slot 2 for this game" was impossible to
                     // express, and every game just kept whatever card was assigned globally last.
-                    val gameSlot1 = serial?.let { viewModel.perGameCard(it, 1) }
-                    val gameSlot2 = serial?.let { viewModel.perGameCard(it, 2) }
+                    val gameSlot1 = own?.let { cardInSlot(it, 1) }
+                    val gameSlot2 = own?.let { cardInSlot(it, 2) }
                     MemoryCardRow(
                         item = item,
-                        perGame = serial != null,
-                        slot1Active = if (serial != null) gameSlot1.equals(item.file.name, true) else item.slot1,
-                        slot2Active = if (serial != null) gameSlot2.equals(item.file.name, true) else item.slot2,
-                        onSlot1 = { if (serial != null) viewModel.assignToGame(serial, 1, item) else viewModel.assign(1, item) },
-                        onSlot2 = { if (serial != null) viewModel.assignToGame(serial, 2, item) else viewModel.assign(2, item) },
-                        onClearSlot1 = serial?.let { s -> { viewModel.clearGameCard(s, 1) } },
-                        onClearSlot2 = serial?.let { s -> { viewModel.clearGameCard(s, 2) } },
-                        onExport = item.takeIf { !it.file.isDirectory }?.let { card -> { exportPending = card; exporter.launch(card.file.name) } },
+                        perGame = own != null,
+                        slot1Active = if (own != null) gameSlot1.equals(item.file.name, true) else item.slot1,
+                        slot2Active = if (own != null) gameSlot2.equals(item.file.name, true) else item.slot2,
+                        onSlot1 = { if (own != null) viewModel.assignToGame(own, 1, item) else viewModel.assign(1, item) },
+                        onSlot2 = { if (own != null) viewModel.assignToGame(own, 2, item) else viewModel.assign(2, item) },
+                        onClearSlot1 = own?.let { g -> { viewModel.clearGameCard(g, 1) } },
+                        onClearSlot2 = own?.let { g -> { viewModel.clearGameCard(g, 2) } },
+                        onExport = item.takeIf { !it.file.isDirectory }?.let { card ->
+                            { if (viewModel.canCopy(card.file)) { exportPending = card; exporter.launch(card.file.name) } }
+                        },
                         onBackups = { backupsTarget = item },
-                        onDelete = { deleteTarget = item },
+                        onDelete = {
+                            val reason = runCatching { viewModel.deletionBlockReason(item) }
+                                .getOrElse { com.armsx2.i18n.I18n.get("library.cardInvalidPath") }
+                            if (reason == null) deleteTarget = item
+                            else com.armsx2.ui.ps2.ps2Toast(context, reason, long = true)
+                        },
                     )
                 }
             }
@@ -291,7 +299,7 @@ fun MemoryCardScreen(onBack: () -> Unit, game: GameInfo? = null, viewModel: Memo
         val name = card.file.name
         val title = str(if (card.replaced) "memcard.import.replaced" else "memcard.import.done").format(name)
         val backedUp = if (card.replaced) str("memcard.import.backedUp").format(str("memcard.backups")) else null
-        if (viewModel.inUse(name, serial)) {
+        if (viewModel.inUse(name, own)) {
             com.armsx2.ui.common.NotifyOverlay(
                 title = title,
                 message = listOfNotNull(backedUp, str("memcard.import.inSlot")).joinToString("\n\n"),
@@ -304,8 +312,8 @@ fun MemoryCardScreen(onBack: () -> Unit, game: GameInfo? = null, viewModel: Memo
                 message = listOfNotNull(backedUp, str("memcard.import.useSlot").format(str("memcard.slot1"), str("memcard.slot2"))).joinToString("\n\n"),
                 choices = listOf(
                     str("memcard.import.notNow") to viewModel::dismissImported,
-                    str("memcard.slot1") to { viewModel.useImported(card, 1, serial) },
-                    str("memcard.slot2") to { viewModel.useImported(card, 2, serial) },
+                    str("memcard.slot1") to { viewModel.useImported(card, 1, own) },
+                    str("memcard.slot2") to { viewModel.useImported(card, 2, own) },
                 ),
                 onDismiss = viewModel::dismissImported,
                 idPrefix = "memcard-imported",
@@ -379,7 +387,9 @@ private fun MemoryCardRow(
                 }
                 Spacer(Modifier.width(7.dp))
                 TextButton(onClick = onBackups, modifier = Modifier.controllerFocusable("memcard.${item.file.name}.backups", onConfirm = onBackups)) { Text(str("memcard.backups")) }
-                TextButton(onClick = onDelete, enabled = !item.slot1 && !item.slot2, modifier = Modifier.controllerFocusable("memcard.${item.file.name}.delete", onConfirm = onDelete)) { Text(str("action.delete")) }
+                if (!perGame) {
+                    TextButton(onClick = onDelete, modifier = Modifier.controllerFocusable("memcard.${item.file.name}.delete", onConfirm = onDelete)) { Text(str("action.delete")) }
+                }
             }
         }
     }
@@ -391,9 +401,7 @@ private fun CreateCardDialog(onDismiss: () -> Unit, onCreate: (String, Int, Int)
     var size by remember { mutableIntStateOf(1) }
     var type by remember { mutableIntStateOf(1) } // 1 = File, 2 = Folder
     val nameLabel = str("memcard.cardName.label")
-    // Live update, not "closing the keyboard is the done signal": this panel outlives the
-    // keyboard, so the draft name has to be visible on the row behind it while you type.
-    val editName = { com.armsx2.ui.home.LibraryKeyboard.open(name, { name = it }, nameLabel) }
+    val editName = { com.armsx2.ui.home.LibraryKeyboard.open(name, placeholder = nameLabel, onDone = { name = it }) }
     com.armsx2.ui.common.PadModal(
         key = "memcard-create",
         onDismiss = onDismiss,

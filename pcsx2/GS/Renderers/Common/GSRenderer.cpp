@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "DebugTools/PineDraw.h"
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/ImGuiManager.h"
+#include "DebugTools/PineImage.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/Common/GSFieldShiftPolicy.h"
 #include "GS/Renderers/Common/GSInterlaceModePolicy.h"
 #include "GS/Renderers/Common/GSPresentationPolicy.h"
 #include "GS/Renderers/Common/GSSnapshotPolicy.h"
+#include "GS/Renderers/Common/LibretroHandoff.h"
 #include "GS/DriverReport/GSDriverReport.h"
 #include "GS/GSDump.h"
 #include "GS/GSDumpBundle.h"
@@ -19,6 +22,9 @@
 #ifdef ENABLE_VULKAN
 #include "GS/Renderers/Vulkan/GSLsfg.h"
 #include "GS/Renderers/Vulkan/VKLibretro.h"
+#endif
+#ifdef ENABLE_OPENGL
+#include "GS/Renderers/OpenGL/GLLibretro.h"
 #endif
 #include "Host.h"
 #include "PerformanceMetrics.h"
@@ -39,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <ctime>
 #include <deque>
 #include <thread>
 #include <mutex>
@@ -87,7 +94,6 @@ static GSVector4 s_last_draw_rect;
 static Common::Timer::Value s_last_gpu_reset_time;
 
 // Screen alignment
-static GSDisplayAlignment s_display_alignment = GSDisplayAlignment::Center;
 // Android portrait (GitHub #375): top-align the render instead of vertically centering it,
 // so the bottom of a tall screen is free for touch controls. Applied only when the window
 // is portrait (height > width); read live per-present. Default on; user can switch to Center.
@@ -113,10 +119,9 @@ static int s_sbs_vr_height = 0;
 // frame's on-screen rect to size the RetroArch shader chain, and it runs before them.
 static GSVector4i CalculateDrawSrcRect(const GSTexture* src, const GSVector2i real_size);
 static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const GSVector4i& src_rect,
-	const GSVector2i& src_size, GSDisplayAlignment alignment, bool flip_y, bool is_progressive);
+	const GSVector2i& src_size, bool flip_y, bool is_progressive, bool align_top_left = false);
 
 GSRenderer::GSRenderer()
-	: m_shader_time_start(Common::Timer::GetCurrentValue())
 {
 	s_last_draw_rect = GSVector4::zero();
 }
@@ -475,6 +480,8 @@ bool GSRenderer::Merge(int field)
 		const int fb_top = PCRTCDisplays.PCRTCDisplays[circuit].framebufferRect.y + y_offset[circuit];
 		const int interlace_field = (mode == 4) ? (field ^ field2 ^ (fb_top & 1)) : (field ^ field2);
 		g_gs_device->Interlace(fs, interlace_field, mode, offset, field_pad, tex_scale[circuit], dst[circuit].y);
+		if (PineImage::Pending()) [[unlikely]]
+			PineImage::Interlace(mode, interlace_field);
 	}
 
 	// Adaptive deinterlacing consumes prior fields. A skipped interlaced frame must update that
@@ -520,7 +527,7 @@ bool GSRenderer::Merge(int field)
 			const GSVector4i pre_src(CalculateDrawSrcRect(pre_chain, m_real_size));
 			const GSVector2i pres_size = g_gs_device->GetPresentationSize();
 			const GSVector4 pre_dst(CalculateDrawDstRect(pres_size.x,
-				pres_size.y, pre_src, pre_chain->GetSize(), s_display_alignment,
+				pres_size.y, pre_src, pre_chain->GetSize(),
 				g_gs_device->UsesLowerLeftOrigin(), GetVideoMode() == GSVideoMode::SDTV_480P));
 			const GSVector2i on_screen(
 				static_cast<int>(std::floor((pre_dst.z - pre_dst.x) + 0.5f)),
@@ -599,7 +606,7 @@ static float GetCurrentAspectRatioFloat(bool is_progressive)
 	}
 }
 
-static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const GSVector4i& src_rect, const GSVector2i& src_size, GSDisplayAlignment alignment, bool flip_y, bool is_progressive)
+static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const GSVector4i& src_rect, const GSVector2i& src_size, bool flip_y, bool is_progressive, bool align_top_left)
 {
 	const float f_width = static_cast<float>(window_width);
 	const float f_height = static_cast<float>(window_height);
@@ -696,21 +703,9 @@ static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const
 	}
 	else
 	{
-		switch (alignment)
-		{
-			case GSDisplayAlignment::Center:
-				target_x = (f_width - target_width) * 0.5f;
-				break;
-			case GSDisplayAlignment::RightOrBottom:
-				target_x = (f_width - target_width);
-				break;
-			case GSDisplayAlignment::LeftOrTop:
-			default:
-				target_x = 0.0f;
-				break;
-		}
+		target_x = align_top_left ? 0.0f : ((f_width - target_width) * 0.5f);
 	}
-	const bool is_portrait_window_outer = window_height > window_width;
+	const bool is_portrait_window = window_height > window_width;
 	if (target_height >= f_height)
 	{
 		// The render is TALLER than the window, so the overflow is normally split evenly and the
@@ -720,7 +715,7 @@ static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const
 		// ★ This branch is the one landscape actually takes. A 4:3 game on a wide phone fills the
 		// height and pillarboxes the sides, so there is no vertical slack and the `else` below never
 		// runs — which is exactly why the landscape setting appeared to do nothing at first.
-		target_y = (s_landscape_render_top && !is_portrait_window_outer)
+		target_y = (s_landscape_render_top && !is_portrait_window)
 			? 0.0f
 			: -((target_height - f_height) * 0.5f);
 	}
@@ -728,28 +723,20 @@ static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const
 	{
 		// Android #375: top-align the render in a PORTRAIT window (bottom stays free for
 		// touch controls). Vertical only — horizontal alignment (target_x) is unchanged.
-		const bool is_portrait_window = is_portrait_window_outer;
-		GSDisplayAlignment v_align = alignment;
-		if ((s_portrait_render_top && is_portrait_window) ||
-			(s_landscape_render_top && !is_portrait_window))
-			v_align = GSDisplayAlignment::LeftOrTop;
-		switch (v_align)
+		if (s_portrait_render_top && is_portrait_window)
 		{
-			case GSDisplayAlignment::Center:
-				target_y = (f_height - target_height) * 0.5f;
-				break;
-			case GSDisplayAlignment::RightOrBottom:
-				target_y = (f_height - target_height);
-				break;
-			case GSDisplayAlignment::LeftOrTop:
-			default:
-				// Push clear of a notch/punch-hole camera when the host asked for it. Only applies
-				// to the top-align case; this branch already knows the render is shorter than the
-				// window, so shifting it down cannot clip the bottom.
-				target_y = (s_portrait_render_top && window_height > window_width)
-					? static_cast<float>(s_portrait_render_top_inset)
-					: 0.0f;
-				break;
+			// Push clear of a notch/punch-hole camera when the host asked for it. This branch
+			// already knows the render is shorter than the window, so shifting it down cannot
+			// clip the bottom.
+			target_y = static_cast<float>(s_portrait_render_top_inset);
+		}
+		else if (align_top_left || (s_landscape_render_top && !is_portrait_window))
+		{
+			target_y = 0.0f;
+		}
+		else
+		{
+			target_y = (f_height - target_height) * 0.5f;
 		}
 	}
 
@@ -767,8 +754,8 @@ static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const
 
 /// The two eye rects of side-by-side VR. Each half of the window holds a box s_sbs_vr_size percent
 /// of the half, moved within the room left over by the distance and height settings; the frame is
-/// fitted into each box at its aspect ratio and centred there. The display alignment and render-top
-/// options do not apply: a headset's lenses are centred on its halves.
+/// fitted into each box at its aspect ratio and centred there. The render-top options do not apply: a
+/// headset's lenses are centred on its halves.
 static void CalculateSideBySideRects(s32 window_width, s32 window_height, const GSVector4i& src_rect,
 	const GSVector2i& src_size, bool flip_y, bool is_progressive, GSVector4* left, GSVector4* right)
 {
@@ -785,7 +772,7 @@ static void CalculateSideBySideRects(s32 window_width, s32 window_height, const 
 	const float right_box_x = half_w + room_x + apart;
 
 	const GSVector4 fit = CalculateDrawDstRect(static_cast<s32>(box_w), static_cast<s32>(box_h), src_rect, src_size,
-		GSDisplayAlignment::Center, false, is_progressive);
+		false, is_progressive);
 	const float fit_w = fit.z - fit.x;
 	const float fit_h = fit.w - fit.y;
 	const float in_x = (box_w - fit_w) * 0.5f;
@@ -798,21 +785,21 @@ static void CalculateSideBySideRects(s32 window_width, s32 window_height, const 
 
 /// Draws [current] at [draw_rect], or at both eye rects while side-by-side VR is on.
 static void PresentFrameRects(GSTexture* current, const GSVector4i& src_rect, const GSVector4& src_uv,
-	const GSVector4& draw_rect, bool is_progressive, float shader_time, bool force_linear = false)
+	const GSVector4& draw_rect, bool is_progressive, bool force_linear = false)
 {
 	const PresentShader shader = s_tv_shader_indices[GSConfig.TVShader];
 	const Filter filter = BilnIf(force_linear || GSConfig.LinearPresent != GSPostBilinearMode::Off);
 	if (!s_sbs_vr)
 	{
-		g_gs_device->PresentRect(current, src_uv, nullptr, draw_rect, shader, shader_time, filter);
+		g_gs_device->PresentRect(current, src_uv, draw_rect, shader, filter);
 		return;
 	}
 	const GSVector2i pres_size = g_gs_device->GetPresentationSize();
 	GSVector4 left, right;
 	CalculateSideBySideRects(pres_size.x, pres_size.y, src_rect, current->GetSize(), g_gs_device->UsesLowerLeftOrigin(),
 		is_progressive, &left, &right);
-	g_gs_device->PresentRect(current, src_uv, nullptr, left, shader, shader_time, filter);
-	g_gs_device->PresentRect(current, src_uv, nullptr, right, shader, shader_time, filter);
+	g_gs_device->PresentRect(current, src_uv, left, shader, filter);
+	g_gs_device->PresentRect(current, src_uv, right, shader, filter);
 }
 
 static GSVector4i CalculateDrawSrcRect(const GSTexture* src, const GSVector2i real_size)
@@ -1044,23 +1031,14 @@ void GSRenderer::SubmitVsync(u32 field, bool registers_written, const std::optio
 {
 	m_show_at_vsync = show;
 
-	// VSYNC is never queued: present runs on the MTGS thread behind a drain, so
+	// The vsync is never queued: present runs on the MTGS thread behind a drain, so
 	// the back thread stays off the GSDevice on present paths entirely (which
 	// is also what keeps SW + GL-present devices legal in queued modes).
 	DrainBackQueue();
 
-	GSBackQueue::VsyncRecord rec;
-	rec.field = field;
-	rec.registers_written = registers_written;
-	// The back thread advances the draw and transfer serials as it executes records, so this has
-	// to follow the drain.
-	rec.idle_frame = IsIdleFrame();
-	ExecVsyncRecord(rec);
-}
-
-void GSRenderer::ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec)
-{
-	VSync(rec.field, rec.registers_written, rec.idle_frame);
+	// The back thread advances the draw and transfer serials as it executes records, so IsIdleFrame()
+	// has to follow the drain.
+	VSync(field, registers_written, IsIdleFrame());
 }
 
 #ifdef __ANDROID__
@@ -1088,11 +1066,25 @@ static GSVector4 RemotePlayArea(const GSVector4& draw_rect)
 }
 #endif
 
+static bool HasLibretroCanvas()
+{
+#ifdef ENABLE_VULKAN
+	if (VKLibretro::Active)
+		return true;
+#endif
+#ifdef ENABLE_OPENGL
+	if (GLLibretro::Active)
+		return true;
+#endif
+	return false;
+}
+
 void GSRenderer::ShowField(const GSFieldShow::Field& show)
 {
 	const u32 field = show.field;
 	const bool idle_frame = IsIdleFrame();
 	m_new_picture |= show.new_picture;
+	m_picture_since_present |= show.new_picture;
 
 	bool skip_frame = false;
 	if (GSConfig.SkipDuplicateFrames)
@@ -1122,29 +1114,19 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 		}
 	}
 
-	// ★ Manual frame skip and the max-presented-FPS cap. Both were fully implemented in GS.cpp with
-	// JNI setters wired to live UI controls, and both had ZERO readers — GSGetManualFrameSkip() and
-	// GSGetMaxPresentInterval() were never called, so the in-game "Frame Skip" picker (0..5) and the
-	// FPS cap silently did nothing. The GS.cpp comments named this exact function as the reader, so
-	// the consumer was lost rather than never written. Restored here.
-	//
-	// Manual skipping omits presentation only. Platform-opted FPS caps may additionally omit final
-	// composition after Merge() has verified the current outputs; emulation and GS writes still run.
-	m_fps_cap_present_skip = false;
+	// Frame Skip N presents one in every N + 1 of the fields duplicate skipping keeps. A field that was left out above is
+	// not counted: if it were, a game that repeats each picture could have a repeat at every field that is due, and none
+	// of its pictures would be presented.
+	if (!skip_frame)
 	{
-		const u32 manual_skip = GSGetManualFrameSkip();
-		if (manual_skip > 0)
-		{
-			// Present 1 frame in every (manual_skip + 1).
-			m_manual_frameskip_phase = (m_manual_frameskip_phase + 1) % (manual_skip + 1);
-			if (m_manual_frameskip_phase != 0)
-				skip_frame = true;
-		}
-		else
-		{
-			m_manual_frameskip_phase = 0;
-		}
+		m_manual_frameskip_phase = (m_manual_frameskip_phase + 1) % (GSGetManualFrameSkip() + 1);
+		skip_frame = m_manual_frameskip_phase != 0;
 	}
+
+	// The presented-FPS cap thins what is left. Duplicate skipping and Frame Skip omit presentation only. A field the cap
+	// leaves out may also go without its final composition, on platforms that opt in, once Merge() has verified the current
+	// outputs. Emulation and GS writes always run.
+	m_fps_cap_present_skip = false;
 	if (!skip_frame)
 	{
 		if (!GSGetPresentCapSuspended())
@@ -1176,6 +1158,7 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 		!GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()) && g_gs_device->GetCurrent() != nullptr;
 
 	const u64 draws_before = s_n;
+	const u64 transfers_before = s_transfer_n;
 	bool merged_frame;
 	if (!request_skipped_final_render)
 	{
@@ -1193,6 +1176,31 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 	}
 	const bool skipped_final_render = request_skipped_final_render && merged_frame;
 	const bool blank_frame = !merged_frame;
+	if (PineDraw::Active()) [[unlikely]]
+		PineDraw::Frame(merged_frame && !skipped_final_render ? g_gs_device->GetCurrent() : nullptr, field);
+	if (PineImage::Pending()) [[unlikely]]
+	{
+		PineImage::Frame frame;
+		frame.field = field;
+		frame.draw = draws_before;
+		frame.transfer = transfers_before;
+		frame.pmode = m_regs->PMODE.U64;
+		frame.smode2 = m_regs->SMODE2.U64;
+		frame.dispfb = {m_regs->DISP[0].DISPFB.U64, m_regs->DISP[1].DISPFB.U64};
+		frame.display = {m_regs->DISP[0].DISPLAY.U64, m_regs->DISP[1].DISPLAY.U64};
+		frame.interlaced = isReallyInterlaced();
+		frame.newPicture = show.new_picture;
+		frame.registersChanged = show.registers_changed;
+		GSTexture* const current = g_gs_device->GetCurrent();
+		if (current && merged_frame && !skipped_final_render)
+		{
+			frame.width = current->GetWidth();
+			frame.height = current->GetHeight();
+			const GSVector4i rect = CalculateDrawSrcRect(current, m_real_size);
+			frame.src = {rect.x, rect.y, rect.z, rect.w};
+		}
+		PineImage::Capture(frame, merged_frame, skipped_final_render);
+	}
 	// Run length, not just "was blank": the policy below distinguishes a single alternating blank
 	// (an interlaced-field artefact, safe to drop) from a run of them (a fade the game is actually
 	// drawing, which must be presented).
@@ -1231,8 +1239,7 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 	// this disjunction and nowhere else in the function — see its declaration.
 	if (skip_frame || skip_blank || g_gs_device->ShouldSkipPresentingFrame())
 	{
-		if (BeginPresentFrame(true))
-			EndPresentFrame();
+		BeginPresentFrame(true);
 
 		if (!skip_frame)
 			PerformanceMetrics::OnFrameShown();
@@ -1252,14 +1259,13 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 		bool metalfx_ran = false;
 		if (current && !blank_frame)
 		{
-#ifdef ENABLE_VULKAN
 			// Libretro: the output canvas is a backbuffer this side sizes, not
 			// a real window, so track the merged frame — expanded to the target
 			// aspect ratio (the internal-resolution screenshot rule) and
 			// clamped to the geometry advertised to the frontend — so internal
 			// upscale survives the present pass. Resize before the draw rect
 			// below is computed so the whole frame stays consistent.
-			if (VKLibretro::Active)
+			if (HasLibretroCanvas())
 			{
 				const float aspect = GetCurrentAspectRatioFloat(GetVideoMode() == GSVideoMode::SDTV_480P);
 				float fwidth = static_cast<float>(current->GetWidth());
@@ -1269,8 +1275,8 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 				else
 					fwidth = fheight * aspect;
 				const float clamp_scale = std::min({1.0f,
-					static_cast<float>(VKLibretro::kMaxCanvasWidth) / fwidth,
-					static_cast<float>(VKLibretro::kMaxCanvasHeight) / fheight});
+					static_cast<float>(LIBRETRO_MAX_CANVAS_WIDTH) / fwidth,
+					static_cast<float>(LIBRETRO_MAX_CANVAS_HEIGHT) / fheight});
 				const u32 canvas_width = std::max(1, static_cast<int>(std::lround(fwidth * clamp_scale)));
 				const u32 canvas_height = std::max(1, static_cast<int>(std::lround(fheight * clamp_scale)));
 				if (canvas_width != static_cast<u32>(g_gs_device->GetWindowWidth()) ||
@@ -1280,13 +1286,12 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 					ImGuiManager::WindowResized();
 				}
 			}
-#endif
 
 			src_rect = CalculateDrawSrcRect(current, m_real_size);
 			src_uv = GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy();
 			const GSVector2i pres_size = g_gs_device->GetPresentationSize();
 			draw_rect = CalculateDrawDstRect(pres_size.x, pres_size.y,
-				src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
+				src_rect, current->GetSize(), g_gs_device->UsesLowerLeftOrigin(),
 				GetVideoMode() == GSVideoMode::SDTV_480P);
 			s_last_draw_rect = draw_rect;
 
@@ -1385,12 +1390,12 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 
 		if (BeginPresentFrame(false))
 		{
+			if (std::exchange(m_picture_since_present, false))
+				g_gs_device->NotePresentHasNewPicture();
+
 			if (current && !blank_frame)
 			{
-				const u64 current_time = Common::Timer::GetCurrentValue();
-				const float shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(current_time - m_shader_time_start));
-
-				PresentFrameRects(current, src_rect, src_uv, draw_rect, GetVideoMode() == GSVideoMode::SDTV_480P, shader_time,
+				PresentFrameRects(current, src_rect, src_uv, draw_rect, GetVideoMode() == GSVideoMode::SDTV_480P,
 					metalfx_ran && GSConfig.MetalFXQuality != GSMetalFXQuality::Sharpest);
 				// This condition IS "the GS produced a frame this vsync" — every other present
 				// path either has no output to draw or redraws the previous one. Frame generation
@@ -1420,6 +1425,10 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 {
 	s_vsync_count++;
+	if (PineDraw::Active()) [[unlikely]]
+		PineDraw::Field(s_n, g_perfmon.GetFrame(), s_transfer_n, field);
+	if (PineImage::Active()) [[unlikely]]
+		PineImage::Field(field, !m_show_at_vsync);
 
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -1434,12 +1443,9 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			DumpTransferImages();
 
 		if (GSConfig.SaveFrameStats)
-		{
-			m_perfmon_frame = g_perfmon - m_perfmon_frame;
-			m_perfmon_frame.Dump(GetDrawDumpPath("%05lld_f%05lld_frame_stats.txt", s_n, g_perfmon.GetFrame()), GSIsHardwareRenderer());
-			m_perfmon_frame = g_perfmon;
-		}
+			(g_perfmon - m_perfmon_frame).Dump(GetDrawDumpPath("%05lld_f%05lld_frame_stats.txt", s_n, g_perfmon.GetFrame()), GSIsHardwareRenderer());
 	}
+	m_perfmon_frame = g_perfmon;
 
 	if (m_show_at_vsync)
 		ShowField(*m_show_at_vsync);
@@ -1747,14 +1753,11 @@ void GSRenderer::PresentCurrentFrame()
 			const GSVector4 src_uv(GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy());
 			const GSVector2i pres_size = g_gs_device->GetPresentationSize();
 			const GSVector4 draw_rect(CalculateDrawDstRect(pres_size.x, pres_size.y,
-				src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
+				src_rect, current->GetSize(), g_gs_device->UsesLowerLeftOrigin(),
 				GetVideoMode() == GSVideoMode::SDTV_480P));
 			s_last_draw_rect = draw_rect;
 
-			const u64 current_time = Common::Timer::GetCurrentValue();
-			const float shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(current_time - m_shader_time_start));
-
-			PresentFrameRects(current, src_rect, src_uv, draw_rect, GetVideoMode() == GSVideoMode::SDTV_480P, shader_time);
+			PresentFrameRects(current, src_rect, src_uv, draw_rect, GetVideoMode() == GSVideoMode::SDTV_480P);
 		}
 
 		EndPresentFrame();
@@ -1803,11 +1806,6 @@ void GSTranslateWindowToDisplayCoordinatesUnclamped(float window_x, float window
 	*display_y = (window_y - s_last_draw_rect.y) / draw_height;
 }
 
-void GSSetDisplayAlignment(GSDisplayAlignment alignment)
-{
-	s_display_alignment = alignment;
-}
-
 void GSSetPortraitRenderTopInset(int pixels)
 {
 	s_portrait_render_top_inset = (pixels > 0) ? pixels : 0;
@@ -1844,7 +1842,7 @@ bool GSRenderer::IsIdleFrame() const
 bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
 	u32* width, u32* height, std::vector<u32>* pixels)
 {
-	// GV7-2: mid-frame screenshot issues device calls (CreateRenderTarget /
+	// A mid-frame screenshot issues device calls (CreateRenderTarget /
 	// StretchRect) on the MTGS thread; the back thread may be mid-draw on the
 	// same device. The vsync-path callers are already post-drain (no-op there).
 	DrainBackQueue();
@@ -1888,7 +1886,7 @@ bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool 
 	else
 	{
 		draw_rect = CalculateDrawDstRect(window_width, window_height, src_rect, current->GetSize(),
-			GSDisplayAlignment::LeftOrTop, false, is_progressive);
+			false, is_progressive, true);
 	}
 	const u32 draw_width = static_cast<u32>(draw_rect.z - draw_rect.x);
 	const u32 draw_height = static_cast<u32>(draw_rect.w - draw_rect.y);

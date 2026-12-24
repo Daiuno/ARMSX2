@@ -5,13 +5,14 @@ import android.util.Log
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kr.co.iefriends.pcsx2.HttpClient
+import kr.co.iefriends.pcsx2.NativeApp
 import java.io.File
 
 /**
  * Online patch/cheat fetcher — the patch-side counterpart to [CustomDriver].
  *
  * Pulls a game's `.pnach` from the canonical PCSX2 patch database (the same
- * project the bundled `assets/resources/patches.zip` is built from) and parses
+ * project the patches compiled into the core come from) and parses
  * it into individual, toggleable [Entry]s for the in-app browser.
  *
  * Repo facts (verified): default branch is **main**; files are named
@@ -145,6 +146,8 @@ object PatchRepo {
     private val CRC_RE = Regex("^[0-9A-Fa-f]{8}$")
     private val SERIAL_RE = Regex("^[A-Z]{4}-\\d{5}$")
     private val TREE_PATH_RE = Regex("\"path\"\\s*:\\s*\"([^\"]+\\.pnach)\"")
+    private val ARCADE_NAME_RE = Regex("^NM\\d{5}")
+    private val DISC_NAME_RE = Regex("^([A-Z]{4}-\\d{5})_([0-9A-F]{8})")
     private val SECTION_RE = Regex("^\\s*\\[(.+?)]\\s*$")
     private val COMMENT_RE = Regex("^\\s*comment\\s*=\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val GAMETITLE_RE = Regex("(?m)^\\s*gametitle\\s*=\\s*(.+)$")
@@ -163,6 +166,9 @@ object PatchRepo {
         val description: String,
         val body: String,
         val source: String,
+        /** Not written for this version of the disc, as far as the file's name says. Patches hold
+         *  memory addresses, so it can overwrite the wrong code here and freeze the game. */
+        val otherVersion: Boolean = false,
     )
 
     data class Result(
@@ -177,10 +183,10 @@ object PatchRepo {
     )
 
     /** Fetch + parse this game's patches (PCSX2 DB) AND cheats (community DB),
-     *  using the exact serial+CRC known while a game is booted. [bundledZip] is the
-     *  offline patch DB (resources/patches.zip) — read FIRST so patches resolve even when
-     *  the booted CRC isn't a DB filename or the network is rate-limited; the network below
-     *  only supplements. Without it, the in-game manager showed cheats but no patches. */
+     *  using the exact serial+CRC known while a game is booted. The patches the core carries
+     *  are read FIRST so patches resolve even when the network is rate-limited; the network
+     *  below only supplements. Without them, the in-game manager showed cheats but no patches.
+     *  Patches for another version of the disc are listed only when none is for this one. */
     /**
      * ★ SUSPEND, and it checks for cancellation between every network call.
      *
@@ -194,7 +200,7 @@ object PatchRepo {
      * Every loop below now yields that ability back. It does not make the scan faster; it makes it
      * STOP.
      */
-    suspend fun fetchForGame(serial: String?, crc: String, bundledZip: File? = null): Result {
+    suspend fun fetchForGame(serial: String?, crc: String): Result {
         val c = crc.trim().uppercase()
         if (!CRC_RE.matches(c))
             return Result("", emptyList(), "No game CRC yet. Boot the game first.")
@@ -203,15 +209,12 @@ object PatchRepo {
         val entries = mutableListOf<Entry>()
 
         // Patches from the BUNDLED DB first (offline, complete — every <SERIAL>_<CRC>.pnach),
-        // deduped by name; the network lookups below only add anything fresher. This is why a
-        // booted game whose exact CRC differs from the DB's filenames still gets its patches.
-        if (!serial.isNullOrBlank()) {
-            bundledPatchesForSerial(bundledZip, serial.uppercase()).let { (gt, es, _) ->
-                if (es.isNotEmpty()) {
-                    if (gametitle.isEmpty()) gametitle = gt
-                    entries += es
-                }
-            }
+        // deduped by name; the network lookups below only add anything fresher.
+        val bundled = serial?.takeIf { it.isNotBlank() }?.let { bundledForVersion(it.uppercase(), c) }
+        val bundledFits = bundled != null && bundled.second.none { it.otherVersion }
+        if (bundled != null && bundledFits) {
+            gametitle = bundled.first
+            entries += bundled.second
         }
 
         // Patches (widescreen / fixes): prefer <serial>_<crc>, fall back to <crc>.
@@ -241,6 +244,13 @@ object PatchRepo {
             break
         }
 
+        // Nothing for this version. Another version's patches do fit some discs, such as a
+        // translation of the same release, so list them, marked.
+        if (entries.isEmpty() && bundled != null && !bundledFits) {
+            if (gametitle.isEmpty()) gametitle = bundled.first
+            entries += bundled.second
+        }
+
         // Cheats (community DBs).
         fetchCheats(serial, c)?.let { (gt, es) ->
             if (gametitle.isEmpty()) gametitle = gt
@@ -260,11 +270,11 @@ object PatchRepo {
     internal fun cheatKey(name: String) = name.trim().lowercase().replace(WS_RE, " ")
 
     /** Only the patches the app ships for [serial]: offline and instant, so the browser can show
-     *  them while the online sources are still loading. */
-    fun bundledForSerial(serial: String, bundledZip: File?): Result {
+     *  them while the online sources are still loading. [crc] is the disc's version when known. */
+    fun bundledForSerial(serial: String, crc: String?): Result {
         val s = serial.trim().uppercase()
-        val (gt, es, crc) = bundledPatchesForSerial(bundledZip, s)
-        return Result(gt, es, null, s, crc)
+        val (gt, es, found) = if (crc != null) bundledForVersion(s, crc) else bundledPatchesForSerial(s)
+        return Result(gt, es, null, s, found)
     }
 
     /** Fetch + parse community cheats for a game across [sources]. Matches
@@ -294,7 +304,8 @@ object PatchRepo {
                 val text = get("${src.raw}/${rawPath(m)}") ?: continue
                 val (gt, es) = parse(text, "cheats")
                 if (gametitle.isEmpty()) gametitle = gt
-                for (e in es) if (seenNames.add(cheatKey(e.name))) entries += e
+                val other = haveCrc && !m.substringAfterLast('/').contains(c, ignoreCase = true)
+                for (e in es) if (seenNames.add(cheatKey(e.name))) entries += e.copy(otherVersion = other)
             }
         }
         return if (entries.isEmpty()) null else gametitle to entries
@@ -350,10 +361,10 @@ object PatchRepo {
      * Needs the disc CRC for most matches; without a booted game it comes from [crc] (an earlier
      * search's), else from the bundled patch database, else the serial alone is tried.
      */
-    suspend fun fetchLargeCheats(serial: String, crc: String?, bundledZip: File? = null): Result {
+    suspend fun fetchLargeCheats(serial: String, crc: String?): Result {
         val s = serial.trim().uppercase()
         val c = crc?.trim()?.uppercase()?.takeIf { CRC_RE.matches(it) }
-            ?: bundledPatchesForSerial(bundledZip, s).third.takeIf { CRC_RE.matches(it) }
+            ?: bundledPatchesForSerial(s).third.takeIf { CRC_RE.matches(it) }
             ?: ""
         val found = fetchCheats(s, c, listOf(LARGE_CHEAT_SOURCE))
             ?: return Result("", emptyList(), null, s, c)
@@ -391,7 +402,7 @@ object PatchRepo {
      *  booted, where we have the serial but not the disc CRC. Looks the game up
      *  in the repo file tree to find its `<serial>_<crc>.pnach`; the CRC comes
      *  back in [Result.crc] so the caller can name the saved file correctly. */
-    suspend fun fetchForSerial(serial: String?, bundledZip: File? = null): Result {
+    suspend fun fetchForSerial(serial: String?): Result {
         val s = serial?.trim()?.uppercase()
         if (s.isNullOrBlank() || !SERIAL_RE.matches(s))
             return Result("", emptyList(), "This game has no serial to search the patch database with.")
@@ -405,11 +416,11 @@ object PatchRepo {
         // in-game view uses and instead listed the repo via the GitHub git-tree API — which
         // is rate-limited (60/hr unauth) AND truncates for a repo this size, so a specific
         // serial's patch often wasn't in the returned list. Result: cheats (smaller repos)
-        // showed but patches didn't. The app already ships every `<SERIAL>_<CRC>.pnach` in
-        // resources/patches.zip, so read the serial's patches straight from it — no network,
+        // showed but patches didn't. The core already carries every `<SERIAL>_<CRC>.pnach`,
+        // so read the serial's patches straight from it — no network,
         // no rate limit, no truncation. The network below then only SUPPLEMENTS (fresher
         // patches / Gabominated / cheats).
-        bundledPatchesForSerial(bundledZip, s).let { (gt, es, crc) ->
+        bundledPatchesForSerial(s).let { (gt, es, crc) ->
             if (es.isNotEmpty()) {
                 if (gametitle.isEmpty()) gametitle = gt
                 entries += es
@@ -464,37 +475,57 @@ object PatchRepo {
         return Result(gametitle, entries, null, s, resolvedCrc)
     }
 
-    /** Patches for [serial] read straight from the bundled `resources/patches.zip`
-     *  (entries named `<SERIAL>_<CRC>.pnach` at the zip root). Offline, complete, and
-     *  immune to the GitHub API's rate limit and tree truncation. Returns
-     *  (gametitle, entries, crc); empty when the zip is missing or has no match. */
-    private fun bundledPatchesForSerial(zip: File?, serial: String): Triple<String, List<Entry>, String> {
-        if (zip == null || !zip.isFile) return Triple("", emptyList(), "")
-        return runCatching {
-            java.util.zip.ZipFile(zip).use { zf ->
-                var gametitle = ""
-                var crc = ""
-                val entries = mutableListOf<Entry>()
-                val seen = HashSet<String>()
-                val prefix = "${serial}_"
-                for (e in zf.entries()) {
-                    val base = e.name.substringAfterLast('/')
-                    if (e.isDirectory || !base.startsWith(prefix, ignoreCase = true) ||
-                        !base.endsWith(".pnach", ignoreCase = true)
-                    ) continue
-                    val text = zf.getInputStream(e).use { it.readBytes().toString(Charsets.UTF_8) }
-                    val (gt, es) = parse(text, "patches")
-                    if (gametitle.isEmpty()) gametitle = gt
-                    for (entry in es) if (seen.add(entry.name)) entries += entry
-                    if (crc.isEmpty())
-                        crc = base.removeSuffix(".pnach").substringAfter(prefix, "").substringBefore('_').uppercase()
-                }
-                Triple(gametitle, entries, crc)
-            }
-        }.getOrElse {
-            Log.w(TAG, "bundled patches read failed: ${it.message}")
-            Triple("", emptyList(), "")
+    /** The pnach files compiled into the core whose names start with [prefix], ignoring case, as
+     *  (name, text). Empty when there is none. The core reads the same copy when a game starts, so
+     *  what is listed is what applies. */
+    fun bundledFiles(prefix: String): List<Pair<String, String>> = runCatching {
+        NativeApp.getBundledPnachFiles(prefix).orEmpty().toList().chunked(2) { (name, text) ->
+            name.toString(Charsets.UTF_8) to text.toString(Charsets.UTF_8)
         }
+    }.getOrElse {
+        Log.w(TAG, "bundled patches read failed: ${it.message}")
+        emptyList()
+    }
+
+    /** Patches for [serial] from the ones compiled into the core. Offline, complete, and
+     *  immune to the GitHub API's rate limit and tree truncation. */
+    private fun bundledPatchesForSerial(serial: String) =
+        patchesFromFiles(serial, bundledFiles("${serial}_"))
+
+    private fun bundledForVersion(serial: String, crc: String) =
+        patchesForVersion(serial, crc, bundledFiles("${serial}_"))
+
+    /** Like [patchesFromFiles], but only from the files for version [crc] of the disc. When there
+     *  is none, from the other versions' files, with every entry marked [Entry.otherVersion]. */
+    internal fun patchesForVersion(
+        serial: String,
+        crc: String,
+        files: List<Pair<String, String>>,
+    ): Triple<String, List<Entry>, String> {
+        val own = files.filter { (name, _) -> name.startsWith("${serial}_$crc", ignoreCase = true) }
+        if (own.isNotEmpty()) return patchesFromFiles(serial, own)
+        val (title, entries, found) = patchesFromFiles(serial, files)
+        return Triple(title, entries.map { it.copy(otherVersion = true) }, found)
+    }
+
+    /** [files] are (name, text) of this serial's `<SERIAL>_<CRC>.pnach` files. Returns (gametitle,
+     *  entries, crc): one entry per name, the first file's title and CRC. Empty for no files. */
+    internal fun patchesFromFiles(
+        serial: String,
+        files: List<Pair<String, String>>,
+    ): Triple<String, List<Entry>, String> {
+        var gametitle = ""
+        var crc = ""
+        val entries = mutableListOf<Entry>()
+        val seen = HashSet<String>()
+        for ((name, text) in files) {
+            val (gt, es) = parse(text, "patches")
+            if (gametitle.isEmpty()) gametitle = gt
+            for (entry in es) if (seen.add(entry.name)) entries += entry
+            if (crc.isEmpty())
+                crc = name.substringBeforeLast('.').drop(serial.length + 1).substringBefore('_').uppercase()
+        }
+        return Triple(gametitle, entries, crc)
     }
 
     /** File listing of the Gabominated patch fork, cached for the session. */
@@ -554,6 +585,29 @@ object PatchRepo {
         return added
     }
 
+    /** Whether the core loads [file] for the disc with this [serial] and [crc] (both upper case).
+     *  As in Patch::FindPatchFilesOnDisk: cheats of any version of the disc, patches only of this one. */
+    fun loadsFor(file: File, serial: String?, crc: String?): Boolean {
+        val stem = file.nameWithoutExtension.uppercase()
+        if (crc != null && (stem.startsWith(crc) || (serial != null && stem.startsWith("${serial}_$crc")))) return true
+        return serial != null && isCheat(file) && stem.startsWith("${serial}_")
+    }
+
+    /** The serial and CRC a file made for one disc has in its name ("SLUS-20312_BB3D833A my codes.pnach").
+     *  An arcade game's file has its game ID ("NM00012.pnach"); every arcade game has CRC 0. */
+    fun discInName(file: File): Pair<String, String>? {
+        val name = file.name.uppercase()
+        return DISC_NAME_RE.find(name)?.let { it.groupValues[1] to it.groupValues[2] }
+            ?: ARCADE_NAME_RE.find(name)?.let { it.value to "00000000" }
+    }
+
+    /** Whether the core runs [file]'s sections without their names in the enable list, as it does an
+     *  arcade game's patches (Patch::ReloadEnabledLists). */
+    fun runsUnlisted(file: File): Boolean = !isCheat(file) && ARCADE_NAME_RE.containsMatchIn(file.name.uppercase())
+
+    /** Whether the core reads [file] as cheats, which the Cheats option and Hardcore can hold back. */
+    fun isCheat(file: File): Boolean = file.parentFile?.name == "cheats"
+
     /** Build a `.pnach` (gametitle + the given entries' blocks) for writing. */
     fun buildPnach(gametitle: String, entries: List<Entry>): String = buildString {
         if (gametitle.isNotEmpty()) append("gametitle=").append(gametitle).append("\n\n")
@@ -599,17 +653,78 @@ object PatchRepo {
 
     // ---- Installed-file editing (per-cheat on/off) ----
 
-    /** A cheat/patch parsed from an on-disk `.pnach`, preserving its current
-     *  enabled state so the installed-file editor can round-trip individual
-     *  toggles. [enabled] is true when at least one of the block's `patch=`
-     *  lines is active (not `//`-commented). [body] is the verbatim block as
-     *  found on disk (header + patch lines) so it can be rewritten faithfully. */
+    /** A cheat/patch parsed from an on-disk `.pnach`. [enabled] is true when at least one of its
+     *  `patch=` lines is active (not `//`-commented). [lines] are the numbers of those lines in the file.
+     *  [group] is the `[Section]` they are in, null above the first one. The core runs a section, which is
+     *  one patch, only when its name is in the enable list. [whole] marks the switch with the section's
+     *  name, which is for all of it; the others are for the lines under one `//` note in it. */
     data class LocalCheat(
         val name: String,
         val description: String,
         val enabled: Boolean,
-        val body: String,
+        val lines: List<Int>,
+        val group: String? = null,
+        val whole: Boolean = false,
     )
+
+    /** [cheats] as the core runs them with [enabledNames] in the enable list. Outside a section no name is
+     *  needed. */
+    fun asTheCoreRuns(cheats: List<LocalCheat>, enabledNames: Collection<String>): List<LocalCheat> {
+        val active = sections(cheats.filter { it.enabled })
+        return cheats.map {
+            if (it.group == null) it
+            else it.copy(enabled = it.group in enabledNames && (if (it.whole) it.group in active else it.enabled))
+        }
+    }
+
+    /** The sections [cheats] are in. */
+    fun sections(cheats: List<LocalCheat>): List<String> = cheats.mapNotNull { it.group }.distinct()
+
+    /**
+     * Turn the switches numbered [flipped] of [pnach] [on] or off, with [enabledNames] in the enable list.
+     * Returns the file's new text and the sections that are then on.
+     *
+     * A section goes on and off by its name alone, and its lines stay as the author left them. When it goes
+     * on, its first lines become active if they are not, as older versions commented those out, and all of
+     * them if none is. A switch for one note's lines comments out those lines, and going on takes the
+     * section along.
+     */
+    fun withSwitches(
+        pnach: String,
+        enabledNames: Collection<String>,
+        flipped: Collection<Int>,
+        on: Boolean,
+    ): Pair<String, List<String>> {
+        val cheats = parseInstalled(pnach, "").second
+        val active = cheats.map { it.enabled }.toBooleanArray()
+        val names = sections(cheats).filterTo(LinkedHashSet()) { it in enabledNames }
+        for (i in flipped.sorted()) {
+            val group = cheats[i].group
+            val section = if (cheats[i].whole) cheats.indices.filter { cheats[it].group == group } else listOf(i)
+            if (on) {
+                if (group != null) names.add(group)
+                if (section.none { active[it] }) section.forEach { active[it] = true }
+                active[i] = true
+            } else if (group != null && cheats[i].whole) {
+                names.remove(group)
+            } else if (group == null || group in names) { // Not when its section has just gone off.
+                active[i] = false
+            }
+        }
+        val lines = pnach.lines().toMutableList()
+        cheats.forEachIndexed { i, cheat ->
+            if (active[i] != cheat.enabled) for (n in cheat.lines) lines[n] = withPatchLine(lines[n], active[i])
+        }
+        val text = if (cheats.indices.any { active[it] != cheats[it].enabled }) lines.joinToString("\n") else pnach
+        return text to names.filter { name -> cheats.indices.any { active[it] && cheats[it].group == name } }
+    }
+
+    /** A `patch=` line, active or commented out. */
+    private fun withPatchLine(line: String, active: Boolean): String {
+        val lead = line.takeWhile { it == ' ' || it == '\t' }
+        val bare = line.substring(lead.length).trimStart('/').trimStart()
+        return if (active) lead + bare else "$lead//$bare"
+    }
 
     // `/{0,2}` = an OPTIONAL leading // (0, 1 or 2 slashes). The old `//?` required
     // at least one slash, so ACTIVE `patch=` lines never matched — the per-cheat
@@ -629,52 +744,44 @@ object PatchRepo {
      * A cheat starts at a `[Section]` line, or at a plain `//comment` line that
      * follows a completed block. A cheat is [LocalCheat.enabled] when any of its
      * `patch=` lines is active. Blocks with no `patch=` lines (bare headers,
-     * gametitle) are dropped. This is the inverse of the editor's rebuild.
+     * gametitle) are dropped.
      */
     fun parseInstalled(pnach: String, source: String): Pair<String, List<LocalCheat>> {
         val gametitle = GAMETITLE_RE.find(pnach)?.groupValues?.get(1)?.trim().orEmpty()
         val cheats = mutableListOf<LocalCheat>()
         var name: String? = null
         var desc = ""
-        val body = StringBuilder()
-        var hasPatch = false
+        var lines = mutableListOf<Int>()
         var hasActive = false
+        var group: String? = null
+        var whole = false
         fun flush() {
             val n = name
-            if (n != null && hasPatch) cheats.add(LocalCheat(n, desc, hasActive, body.toString().trimEnd()))
-            name = null; desc = ""; body.setLength(0); hasPatch = false; hasActive = false
+            if (n != null && lines.isNotEmpty()) cheats.add(LocalCheat(n, desc, hasActive, lines, group, whole))
+            name = null; desc = ""; lines = mutableListOf(); hasActive = false; whole = false
         }
-        for (raw in pnach.lines()) {
-            val line = raw.trimEnd()
+        pnach.lines().forEachIndexed { number, line ->
             val trimmed = line.trim()
-            if (trimmed.isEmpty()) { if (name != null) body.append('\n'); continue }
             // Skip file-level metadata (gametitle + ARMSX2 import markers).
-            if (trimmed.startsWith("gametitle", ignoreCase = true)) continue
-            val label = SECTION_RE.find(line.substringBefore("//"))?.groupValues?.get(1)?.trim()
-            val isPatch = isPatchCommand(trimmed)
+            if (trimmed.isEmpty() || trimmed.startsWith("gametitle", ignoreCase = true)) return@forEachIndexed
+            val label = SECTION_RE.find(line.substringBefore("//"))?.groupValues?.get(1)
             val commented = trimmed.startsWith("//")
             when {
-                label != null -> { flush(); name = label; body.append(line).append('\n') }
-                isPatch -> {
+                label != null -> { flush(); group = label; name = label.trim(); whole = true }
+                isPatchCommand(trimmed) -> {
                     if (name == null) name = "Unlabelled"
-                    hasPatch = true
+                    lines.add(number)
                     if (!commented) hasActive = true
-                    body.append(line).append('\n')
                 }
                 commented -> {
                     val text = trimmed.trimStart('/').trim()
                     if (text.equals("ARMSX2 manual PNACH", ignoreCase = true) || META_COMMENT_RE.matches(text))
-                        continue // our own import markers — not a cheat header
+                        return@forEachIndexed // our own import markers — not a cheat header
                     // A comment after a completed block starts the next cheat.
-                    if (hasPatch) flush()
-                    if (name == null) {
-                        if (text.isNotEmpty()) { name = text; body.append(line).append('\n') }
-                    } else {
-                        if (desc.isEmpty()) desc = text
-                        body.append(line).append('\n')
-                    }
+                    if (lines.isNotEmpty()) flush()
+                    if (name == null) name = text.ifEmpty { null }
+                    else if (desc.isEmpty()) desc = text
                 }
-                else -> { if (name != null) body.append(line).append('\n') } // author=, description=, …
             }
         }
         flush()

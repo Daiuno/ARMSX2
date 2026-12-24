@@ -15,6 +15,7 @@
 
 #include "arm64/iR5900-arm64.h"
 #include "arm64/AsmHelpers.h"
+#include "DebugTools/PineOrder.h"
 #include "vtlb.h"
 #include "VU.h"
 #include "Hw.h"
@@ -128,6 +129,21 @@ static void vtlbSoftmemRead(int addr_wreg, u32 bits, bool sign)
 	armAsm->Bind(&done);
 }
 
+// x0 holds the translated pointer. Route only this host page through the
+// existing typed write helpers. Never embed the private writable alias.
+static void checkGuardedStore([[maybe_unused]] a64::Label* slow_path)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+	if (const uptr base = PineOrder::Internal::GuardedBase())
+	{
+		armAsm->Mov(a64::x8, base);
+		armAsm->Sub(a64::x8, a64::x0, a64::x8);
+		armAsm->Cmp(a64::x8, __pagesize);
+		armAsm->B(slow_path, a64::lo);
+	}
+#endif
+}
+
 // Generates inline vtlb write code.
 // addr_reg: W register index with EE virtual address
 // value_reg: W/X register index with value to write
@@ -155,6 +171,7 @@ static void vtlbSoftmemWrite(int addr_wreg, int value_reg, u32 bits)
 
 	a64::Label slow_path, done;
 	armAsm->B(&slow_path, a64::mi);
+	checkGuardedStore(&slow_path);
 
 	// --- Fast path: direct memory write ---
 	switch (bits)
@@ -936,6 +953,7 @@ static void vtlbSoftmemWrite128(int addr_wreg)
 
 	a64::Label slow_path, done;
 	armAsm->B(&slow_path, a64::mi);
+	checkGuardedStore(&slow_path);
 
 	// Fast path: STR q0, [x0]
 	armAsm->Str(a64::q0, a64::MemOperand(a64::x0));
@@ -1374,8 +1392,9 @@ static void recUnalignedLoadDouble(bool is_ldl)
 	// peeks it, pc is this load's fastmem-backpatch key, and pc < block-end
 	// confirms the partner is in-block (so the flag is consumed this block). Gated
 	// off faulting PCs (pc here, pc+4 = the partner) so the proven single-op
-	// backpatch path is taken whenever either previously faulted.
-	if (!g_recompilingDelaySlot && CHECK_FASTMEM && pc < recCurrentBlockEndPC() &&
+	// backpatch path is taken whenever either previously faulted. A pair that loads
+	// into its own base is left alone: its second half loads from the new base.
+	if (!g_recompilingDelaySlot && CHECK_FASTMEM && _Rt_ != _Rs_ && pc < recCurrentBlockEndPC() &&
 		!vtlb_IsFaultingPC(pc) && !vtlb_IsFaultingPC(pc + 4))
 	{
 		const u32 partner = memRead32(pc);

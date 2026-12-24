@@ -190,25 +190,8 @@ private:
 	static constexpr u32 kLibretroBackbuffers = 3;
 	std::array<std::unique_ptr<GSTextureOGL>, kLibretroBackbuffers> m_libretro_bb;
 	u32 m_libretro_bb_idx = 0;
-	bool m_context_released = false;
-	bool m_objects_destroyed = false;
 	bool m_rgba16_unorm_hw_blend = false;
 
-public:
-	// Libretro: the frontend threw away the context this device's own context
-	// shares with, taking the EGL display - and the driver state that lives in
-	// it - with it. Give the context up: afterwards this device can only be
-	// destroyed, never drawn with.
-	//
-	// still_valid says whether the frontend has yet to do the deed, which is
-	// the difference between unbinding the context properly and not daring to
-	// touch it at all.
-	//
-	// Returns whether the thread's binding was actually given up, and so
-	// whether a replacement device can be built on this thread at all.
-	bool AbandonContext(bool still_valid);
-
-private:
 	GLuint m_fbo = 0; // frame buffer container
 	GLuint m_fbo_read = 0; // frame buffer container only for reading
 	GLuint m_fbo_write = 0;	// frame buffer container only for writing
@@ -324,7 +307,6 @@ private:
 
 	void SetSwapInterval();
 	void DestroyResources();
-	void DestroyDeviceObjects();
 
 	void CreateTimestampQueries();
 	void DestroyTimestampQueries();
@@ -455,7 +437,7 @@ public:
 
 	void DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, const GLProgram& ps, Filter filter);
 	void DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, const GLProgram& ps, bool alpha_blend, OMColorMaskSelector cms, Filter filter);
-	void PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, PresentShader shader, float shaderTime, Filter filter) override;
+	void PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect, PresentShader shader, Filter filter) override;
 	void DoUpdateCLUTTexture(GSTexture* sTex, float sScale, u32 offsetX, u32 offsetY, GSTexture* dTex, u32 dOffset, u32 dSize) override;
 	void DoConvertToIndexedTexture(GSTexture* sTex, float sScale, u32 offsetX, u32 offsetY, u32 SBW, u32 SPSM, GSTexture* dTex, u32 DBW, u32 DPSM) override;
 	void DoFilteredDownsampleTexture(GSTexture* sTex, GSTexture* dTex, u32 downsample_factor, const GSVector2i& clamp_min, const GSVector4& dRect) override;
@@ -486,7 +468,6 @@ public:
 
 	void PSSetShaderResource(int i, GSTexture* sr);
 	void PSSetSamplerState(GLuint ss);
-	void ClearSamplerCache() override;
 
 	void OMSetDepthStencilState(GSDepthStencilOGL* dss);
 	void OMSetBlendState(bool enable = false, GLenum src_factor = GL_ONE, GLenum dst_factor = GL_ZERO, GLenum op = GL_FUNC_ADD,

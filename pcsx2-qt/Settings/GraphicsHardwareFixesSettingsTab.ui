@@ -168,9 +168,29 @@
       </widget>
      </item>
      <item>
+      <widget class="QToolButton" name="resetSkipDrawStart">
+       <property name="toolTip">
+        <string>Reset</string>
+       </property>
+       <property name="icon">
+        <iconset theme="restart-line"/>
+       </property>
+      </widget>
+     </item>
+     <item>
       <widget class="QSpinBox" name="skipDrawEnd">
        <property name="maximum">
         <number>10000</number>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QToolButton" name="resetSkipDrawEnd">
+       <property name="toolTip">
+        <string>Reset</string>
+       </property>
+       <property name="icon">
+        <iconset theme="restart-line"/>
        </property>
       </widget>
      </item>
@@ -270,7 +290,7 @@
     </widget>
    </item>
    <item row="7" column="0" colspan="2">
-   <layout class="QGridLayout" name="hwFixesLayout">
+    <layout class="QGridLayout" name="hwFixesLayout">
      <item row="5" column="0">
       <widget class="QCheckBox" name="rewriteLargeSTCoords">
        <property name="text">
@@ -392,8 +412,11 @@
   <tabstop>gpuTargetCLUTMode</tabstop>
   <tabstop>hwAutoFlush</tabstop>
   <tabstop>textureInsideRt</tabstop>
+  <tabstop>limit24BitDepth</tabstop>
   <tabstop>skipDrawStart</tabstop>
+  <tabstop>resetSkipDrawStart</tabstop>
   <tabstop>skipDrawEnd</tabstop>
+  <tabstop>resetSkipDrawEnd</tabstop>
   <tabstop>disableDepthEmulation</tabstop>
   <tabstop>frameBufferConversion</tabstop>
   <tabstop>disablePartialInvalidation</tabstop>
@@ -403,7 +426,9 @@
   <tabstop>disableRenderFixes</tabstop>
   <tabstop>readTCOnClose</tabstop>
   <tabstop>estimateTextureRegion</tabstop>
+  <tabstop>drawBuffering</tabstop>
   <tabstop>rewriteLargeSTCoords</tabstop>
+  <tabstop>targetPageRearranging</tabstop>
  </tabstops>
  <resources/>
  <connections/>

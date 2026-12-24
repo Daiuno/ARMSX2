@@ -1437,6 +1437,14 @@ bool GSHWDrawConfig::BlendState::IsEffective(ColorMaskSelector colormask) const
 	                  ((colormask.key & 8u) && (src_factor_alpha != GSDevice::CONST_ONE || dst_factor_alpha != GSDevice::CONST_ZERO)));
 }
 
+bool GSHWDrawConfig::BlendState::HasDualSourceBlendFactor() const
+{
+	return GSDevice::IsDualSourceBlendFactor(src_factor) ||
+		GSDevice::IsDualSourceBlendFactor(dst_factor) ||
+		GSDevice::IsDualSourceBlendFactor(src_factor_alpha) ||
+		GSDevice::IsDualSourceBlendFactor(dst_factor_alpha);
+}
+
 struct DrawConfigWriter
 {
 	fmt::memory_buffer buffer;
@@ -1911,7 +1919,7 @@ static void DumpAlphaPass(DrawConfigWriter& out, const GSHWDrawConfig::AlphaPass
 
 static void DumpBlendMultipass(DrawConfigWriter& out, const GSHWDrawConfig::BlendMultiPass& bmp)
 {
-	out.WriteLn("enable: {}", bmp.enable);
+	out.WriteLn("enable: {}", bmp.blend.enable);
 	out.WriteLn("no_color1: {}", bmp.no_color1);
 	out.WriteLn("blend_hw: {} ({})", GetPSBlendHWName(static_cast<HWBlendType>(bmp.blend_hw)), bmp.blend_hw);
 	out.WriteLn("dither: {}", bmp.dither);

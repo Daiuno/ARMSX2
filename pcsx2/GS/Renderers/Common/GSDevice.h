@@ -1216,6 +1216,8 @@ struct alignas(16) GSHWDrawConfig
 
 		// Blending has no effect if RGB is masked.
 		bool IsEffective(ColorMaskSelector colormask) const;
+
+		bool HasDualSourceBlendFactor() const;
 	};
 
 	enum class AlphaTestMode
@@ -1313,7 +1315,7 @@ struct alignas(16) GSHWDrawConfig
 	struct BlendMultiPass
 	{
 		BlendState blend;
-		bool enable : 1;
+		bool require_full_barrier : 1;
 		u8 no_color1 : 1;
 		u8 blend_hw : 3; // HWBlendType
 		u8 dither : 2;
@@ -1342,7 +1344,7 @@ struct alignas(16) GSHWDrawConfig
 	
 	bool IsBlending()
 	{
-		return blend.enable || blend_multi_pass.enable || ps.IsSWBlending();
+		return blend.enable || blend_multi_pass.blend.enable || ps.IsSWBlending();
 	}
 
 	// Dumping
@@ -1420,7 +1422,6 @@ public:
 		bool depth_feedback       : 1; ///< Depth feedback loops can be done with DS directly (otherwise need to copy to separate RT).  Implies `feedback_loops`.
 		bool aa1                  : 1; ///< Supports the GS AA1 feature.
 		bool rov                  : 1; ///< Supports rasterizer ordered views for both depth and color.
-		bool copyless_ds_as_rt    : 1; ///< Supports DS as RT without any copies.
 		FeatureSupport()
 		{
 			memset(this, 0, sizeof(*this));
@@ -1556,7 +1557,6 @@ public:
 		
 	void SetColorClipTexture(GSTexture* tex) { m_colclip_rt = tex; }
 
-	bool IsDSAsRTActive() const { return m_ds_as_rt; }
 	/// Create a temporary color clone of depth for depth feedback
 	virtual void BeginDSAsRT(GSTexture* ds, const GSVector4i& drawarea);
 	void InvalidateDSAsRT(GSTexture* ds);

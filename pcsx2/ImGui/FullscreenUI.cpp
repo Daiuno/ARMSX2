@@ -260,9 +260,11 @@ void FullscreenUI::GamepadLayoutChanged()
 	ApplyLayoutSettings();
 }
 
-void FullscreenUI::PreferEnglishGameListChanged()
+void FullscreenUI::AppearanceSettingsChanged()
 {
 	s_prefer_english_titles = Host::GetBaseBoolSettingValue("UI", "PreferEnglishGameList", false);
+	s_show_favorite_icons = Host::GetBaseBoolSettingValue("UI", "ShowFavoriteIcons", true);
+	s_show_custom_settings_icons = Host::GetBaseBoolSettingValue("UI", "ShowCustomSettingsIcons", true);
 }
 
 void FullscreenUI::GameListFavoriteChanged()
@@ -335,7 +337,7 @@ bool FullscreenUI::Initialize()
 	ImGuiFullscreen::UpdateLayoutScale();
 	ImGuiFullscreen::UpdateFontScale();
 	ApplyLayoutSettings();
-	PreferEnglishGameListChanged();
+	AppearanceSettingsChanged();
 
 	if (!ImGuiFullscreen::Initialize("fullscreenui/placeholder.svg") || !LoadResources())
 	{
@@ -843,6 +845,26 @@ ImGuiFullscreen::FileSelectorFilters FullscreenUI::GetImageFileFilters()
 	return {"*.png", "*.jpg", "*.jpeg", "*.bmp"};
 }
 
+static void DisplayStartupError(VMBootResult result, const std::string& message)
+{
+	const std::string title = FSUI_ICONSTR(ICON_FA_TRIANGLE_EXCLAMATION, "Startup Error");
+	if (result == VMBootResult::MissingBIOS)
+	{
+		const auto callback = [](bool confirmed) {
+			if (confirmed)
+				FullscreenUI::ExitFullscreenAndOpenURL(PCSX2_DOCUMENTATION_BIOS_URL);
+		};
+
+		OpenConfirmMessageDialog(title, message, std::move(callback), true,
+			FSUI_ICONSTR(ICON_FA_GLOBE, "Open Setup Guide"),
+			FSUI_ICONSTR(ICON_FA_SQUARE_XMARK, "Close"));
+	}
+	else
+	{
+		OpenInfoMessageDialog(title, message);
+	}
+}
+
 void FullscreenUI::DoVMInitialize(const VMBootParameters& boot_params, bool switch_to_landing_on_failure)
 {
 	auto hardcore_disable_callback = [switch_to_landing_on_failure](
@@ -870,11 +892,12 @@ void FullscreenUI::DoVMInitialize(const VMBootParameters& boot_params, bool swit
 	auto done_callback = [switch_to_landing_on_failure](VMBootResult result, const Error& error) {
 		if (result != VMBootResult::StartupSuccess)
 		{
-			ImGuiFullscreen::OpenInfoMessageDialog(
-				FSUI_ICONSTR(ICON_FA_TRIANGLE_EXCLAMATION, "Startup Error"), error.GetDescription());
+			MTGS::RunOnGSThread([result, error, switch_to_landing_on_failure]() {
+				if (switch_to_landing_on_failure)
+					SwitchToLanding();
 
-			if (switch_to_landing_on_failure)
-				MTGS::RunOnGSThread(SwitchToLanding);
+				DisplayStartupError(result, error.GetDescription());
+			});
 
 			return;
 		}
@@ -2705,6 +2728,7 @@ void FullscreenUI::PopulateGameListEntryList()
 void FullscreenUI::DrawGameListWindow()
 {
 	auto game_list_lock = GameList::GetLock();
+	AppearanceSettingsChanged();
 	PopulateGameListEntryList();
 
 	ImGuiIO& io = ImGui::GetIO();
@@ -2887,30 +2911,27 @@ void FullscreenUI::DrawGameList(const ImVec2& heading_size)
 			const std::string& title = entry->GetTitle(s_prefer_english_titles);
 
 			ImGui::PushFont(g_large_font.first, g_large_font.second);
-			const bool is_favorite = entry->is_favorite;
-			const bool has_custom_settings = entry->has_custom_settings;
 			const float icon_size = GetLineHeight(g_large_font) * 0.75f;
 			const float icon_margin = LayoutScale(8.0f);
 			ImRect visible_title_bb(title_bb);
-			if (is_favorite || has_custom_settings)
-				visible_title_bb.Max.x -= icon_size * 2.0f + icon_margin * 3.0f;
+			visible_title_bb.Max.x -= icon_size * (s_show_favorite_icons + s_show_custom_settings_icons) + icon_margin * (s_show_favorite_icons + s_show_custom_settings_icons);
 			ImGui::RenderTextClipped(visible_title_bb.Min, visible_title_bb.Max, title.c_str(), title.c_str() + title.size(), nullptr,
 				ImVec2(0.0f, 0.0f), &visible_title_bb);
-			if (is_favorite)
+			if (s_show_favorite_icons && entry->is_favorite)
 			{
-				const ImVec2 star_pos(title_bb.Max.x - icon_size - icon_margin,
+				const ImVec2 star_pos(visible_title_bb.Max.x + icon_margin,
 					title_bb.Min.y + (GetLineHeight(g_large_font) - icon_size) * 0.5f);
 				ImGui::GetWindowDrawList()->AddText(g_large_font.first, icon_size,
-					ImVec2(star_pos.x + LayoutScale(1.0f), star_pos.y + LayoutScale(1.0f)), IM_COL32(0, 0, 0, 200), ICON_PF_STAR);
+					ImVec2(star_pos.x + LayoutScale(3.0f), star_pos.y + LayoutScale(3.0f)), IM_COL32(0, 0, 0, 200), ICON_PF_STAR);
 				ImGui::GetWindowDrawList()->AddText(g_large_font.first, icon_size,
 					star_pos, IM_COL32(255, 196, 0, 255), ICON_PF_STAR);
 			}
-			if (has_custom_settings)
+			if (s_show_custom_settings_icons && entry->has_custom_settings)
 			{
-				const ImVec2 gear_pos(title_bb.Max.x - 2.0f * icon_size - 2.0f * icon_margin,
+				const ImVec2 gear_pos(visible_title_bb.Max.x + icon_margin + (icon_size + icon_margin) * s_show_favorite_icons,
 					title_bb.Min.y + (GetLineHeight(g_large_font) - icon_size) * 0.5f);
 				ImGui::GetWindowDrawList()->AddText(g_large_font.first, icon_size,
-					ImVec2(gear_pos.x + LayoutScale(1.0f), gear_pos.y + LayoutScale(1.0f)), IM_COL32(0, 0, 0, 200), ICON_FA_GEAR);
+					ImVec2(gear_pos.x + LayoutScale(3.0f), gear_pos.y + LayoutScale(3.0f)), IM_COL32(0, 0, 0, 200), ICON_FA_GEAR);
 				ImGui::GetWindowDrawList()->AddText(g_large_font.first, icon_size,
 					gear_pos, IM_COL32(87, 181, 255, 255), ICON_FA_GEAR);
 			}
@@ -3154,22 +3175,22 @@ void FullscreenUI::DrawGameGrid(const ImVec2& heading_size)
 			bb.Max -= style.FramePadding;
 
 			DrawGameCover(entry, ImGui::GetWindowDrawList(), bb.Min, bb.Min + image_size);
-			if (entry->is_favorite)
+			if (s_show_favorite_icons && entry->is_favorite)
 			{
 				const float star_size = std::clamp(image_width * 0.12f, LayoutScale(18.0f), LayoutScale(42.0f));
-				const ImVec2 star_pos(bb.Min.x + image_width - star_size - LayoutScale(6.0f), bb.Min.y + LayoutScale(6.0f));
+				const ImVec2 star_pos(bb.Min.x + image_width - star_size - LayoutScale(10.0f), bb.Min.y + LayoutScale(6.0f));
 				ImGui::GetWindowDrawList()->AddText(g_medium_font.first, star_size,
-					ImVec2(star_pos.x + LayoutScale(1.0f), star_pos.y + LayoutScale(1.0f)),
+					ImVec2(star_pos.x + LayoutScale(3.0f), star_pos.y + LayoutScale(3.0f)),
 					IM_COL32(0, 0, 0, 200), ICON_PF_STAR);
 				ImGui::GetWindowDrawList()->AddText(g_medium_font.first, star_size, star_pos,
 					IM_COL32(255, 196, 0, 255), ICON_PF_STAR);
 			}
-			if (entry->has_custom_settings)
+			if (s_show_custom_settings_icons && entry->has_custom_settings)
 			{
 				const float gear_size = std::clamp(image_width * 0.12f, LayoutScale(18.0f), LayoutScale(42.0f));
 				const ImVec2 gear_pos(bb.Min.x + LayoutScale(6.0f), bb.Min.y + LayoutScale(6.0f));
 				ImGui::GetWindowDrawList()->AddText(g_medium_font.first, gear_size,
-					ImVec2(gear_pos.x + LayoutScale(1.0f), gear_pos.y + LayoutScale(1.0f)),
+					ImVec2(gear_pos.x + LayoutScale(3.0f), gear_pos.y + LayoutScale(3.0f)),
 					IM_COL32(0, 0, 0, 200), ICON_FA_GEAR);
 				ImGui::GetWindowDrawList()->AddText(g_medium_font.first, gear_size, gear_pos,
 					IM_COL32(87, 181, 255, 255), ICON_FA_GEAR);
@@ -3448,6 +3469,12 @@ void FullscreenUI::DrawGameListSettingsWindow()
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_PF_STAR, "Favorites Only"),
 			FSUI_CSTR("Only displays games marked as favorites in the list and grid."), "UI",
 			"FullscreenUIFavoritesOnly", false);
+		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_PF_STAR, "Show Favorite Icons"),
+			FSUI_CSTR("Shows a star icon in the game list on favorited games."), "UI",
+			"ShowFavoriteIcons", true);
+		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_GEAR, "Show Custom Settings Icons"),
+			FSUI_CSTR("Shows a gear icon in the game list on games with custom settings applied."), "UI",
+			"ShowCustomSettingsIcons", true);
 	}
 
 	MenuHeading(FSUI_CSTR("Operations"));
@@ -4283,6 +4310,8 @@ TRANSLATE_NOOP("FullscreenUI", "Determines which field the game list will be sor
 TRANSLATE_NOOP("FullscreenUI", "Reverses the game list sort order from the default (usually ascending to descending).");
 TRANSLATE_NOOP("FullscreenUI", "Shows Titles for Games when in Game Grid View Mode");
 TRANSLATE_NOOP("FullscreenUI", "Only displays games marked as favorites in the list and grid.");
+TRANSLATE_NOOP("FullscreenUI", "Shows a star icon in the game list on favorited games.");
+TRANSLATE_NOOP("FullscreenUI", "Shows a gear icon in the game list on games with custom settings applied.");
 TRANSLATE_NOOP("FullscreenUI", "Operations");
 TRANSLATE_NOOP("FullscreenUI", "Identifies any new files added to the game directories.");
 TRANSLATE_NOOP("FullscreenUI", "Forces a full rescan of all games previously identified.");
@@ -4346,6 +4375,8 @@ TRANSLATE_NOOP("FullscreenUI", "Refresh List");
 TRANSLATE_NOOP("FullscreenUI", "Change View");
 TRANSLATE_NOOP("FullscreenUI", "Launch Options");
 TRANSLATE_NOOP("FullscreenUI", "Startup Error");
+TRANSLATE_NOOP("FullscreenUI", "Open Setup Guide");
+TRANSLATE_NOOP("FullscreenUI", "Close");
 TRANSLATE_NOOP("FullscreenUI", "Select Disc Image");
 TRANSLATE_NOOP("FullscreenUI", "Select Disc Drive");
 TRANSLATE_NOOP("FullscreenUI", "WARNING: Memory Card Busy");
@@ -4387,13 +4418,14 @@ TRANSLATE_NOOP("FullscreenUI", "Sort By");
 TRANSLATE_NOOP("FullscreenUI", "Sort Reversed");
 TRANSLATE_NOOP("FullscreenUI", "Show Titles");
 TRANSLATE_NOOP("FullscreenUI", "Favorites Only");
+TRANSLATE_NOOP("FullscreenUI", "Show Favorite Icons");
+TRANSLATE_NOOP("FullscreenUI", "Show Custom Settings Icons");
 TRANSLATE_NOOP("FullscreenUI", "Scan For New Games");
 TRANSLATE_NOOP("FullscreenUI", "Rescan All Games");
 TRANSLATE_NOOP("FullscreenUI", "Website");
 TRANSLATE_NOOP("FullscreenUI", "Support Forums");
 TRANSLATE_NOOP("FullscreenUI", "GitHub Repository");
 TRANSLATE_NOOP("FullscreenUI", "License");
-TRANSLATE_NOOP("FullscreenUI", "Close");
 TRANSLATE_NOOP("FullscreenUI", "Use Title File Names");
 TRANSLATE_NOOP("FullscreenUI", "Stop");
 TRANSLATE_NOOP("FullscreenUI", "Start");

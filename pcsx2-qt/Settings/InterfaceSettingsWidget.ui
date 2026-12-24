@@ -7,7 +7,7 @@
     <x>0</x>
     <y>0</y>
     <width>725</width>
-    <height>637</height>
+    <height>670</height>
    </rect>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
@@ -89,6 +89,13 @@
        <widget class="QCheckBox" name="preferEnglishGameList">
         <property name="text">
          <string>Prefer English Game Titles</string>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="0" colspan="2">
+       <widget class="QCheckBox" name="allowMouseWheelChanges">
+        <property name="text">
+         <string>Allow Setting Changes On Scroll</string>
         </property>
        </widget>
       </item>
@@ -269,6 +276,16 @@
          </widget>
         </item>
         <item>
+         <widget class="QToolButton" name="resetBackgroundOpacity">
+          <property name="toolTip">
+           <string>Reset</string>
+          </property>
+          <property name="icon">
+           <iconset theme="restart-line"/>
+          </property>
+         </widget>
+        </item>
+        <item>
          <widget class="QLabel" name="backgroundScaleLabel">
           <property name="sizePolicy">
            <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
@@ -404,6 +421,7 @@
   <tabstop>promptOnStateLoadSaveFailure</tabstop>
   <tabstop>preferEnglishGameList</tabstop>
   <tabstop>mouseLock</tabstop>
+  <tabstop>allowMouseWheelChanges</tabstop>
   <tabstop>startFullscreen</tabstop>
   <tabstop>doubleClickTogglesFullscreen</tabstop>
   <tabstop>renderToSeparateWindow</tabstop>
@@ -416,6 +434,7 @@
   <tabstop>backgroundBrowse</tabstop>
   <tabstop>backgroundReset</tabstop>
   <tabstop>backgroundOpacity</tabstop>
+  <tabstop>resetBackgroundOpacity</tabstop>
   <tabstop>backgroundScale</tabstop>
   <tabstop>autoUpdateTag</tabstop>
   <tabstop>autoUpdateEnabled</tabstop>

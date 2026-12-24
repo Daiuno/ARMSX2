@@ -304,7 +304,7 @@ void main()
 	vtx = load_vertex(vid >> 2);
 
 	vtx.p.x += ((vid & 1u) != 0u) ? PointSize.x : 0.0f;
-	vtx.p.y += ((vid & 2u) != 0u) ? PointSize.y : 0.0f;
+	vtx.p.y += ((vid & 2u) != 0u) ? PointSize.y : 0.0f; // +Y is down on VK
 
 #elif (VS_EXPAND == VS_EXPAND_LINE) || (VS_EXPAND == VS_EXPAND_LINE_AA1)
 
@@ -650,7 +650,7 @@ layout(location = 0) in VSOutput
 	vec4 o_col0;
 #endif
 
-#if PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && PS_NO_COLOR1 && PS_DEPTH_FEEDBACK_SUPPORT == 2
+#if PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && PS_NO_COLOR1 && !(PS_ROV_COLOR || PS_ROV_DEPTH) && PS_DEPTH_FEEDBACK_SUPPORT == 2
 	#if !PS_NO_COLOR || PS_DATE >= 5
 		// Color target occupies location 1.
 		layout(location = 1) out float o_col1;
@@ -661,13 +661,13 @@ layout(location = 0) in VSOutput
 #endif
 
 #if PS_ROV_COLOR
-	layout(set = 1, binding = 5, rgba8) uniform restrict coherent image2D RtImageRov;
+	layout(set = 1, binding = 2, rgba8) uniform restrict coherent image2D RtImageRov;
 	vec4 rov_rt_value;
 	vec4 sample_from_rt() { return rov_rt_value; }
 #endif
 
 #if PS_ROV_DEPTH
-	layout(set = 1, binding = 6, r32f) uniform restrict coherent image2D DepthImageRov;
+	layout(set = 1, binding = 3, r32f) uniform restrict coherent image2D DepthImageRov;
 	float rov_depth_value;
 	float sample_from_depth() { return rov_depth_value; }
 #endif
@@ -684,28 +684,28 @@ layout(set = 1, binding = 1) uniform texture2D Palette;
 			vec4 sample_from_rt() { return texelFetch(RtSampler, ivec2(gl_FragCoord.xy), 0); }
 		#endif
 		#if (PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && !PS_ROV_DEPTH)
-			layout(set = 1, binding = 4) uniform texture2D DepthSampler;
+			layout(set = 1, binding = 3) uniform texture2D DepthSampler;
 			float sample_from_depth() { return texelFetch(DepthSampler, ivec2(gl_FragCoord.xy), 0).r; }
 		#endif
 	#else
 		// Must consider each case separately since the input attachment indices must be consecutive.
 		#if (PS_FEEDBACK_LOOP_IS_NEEDED_RT && !PS_ROV_COLOR) && (PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && !PS_ROV_DEPTH)
 			layout(input_attachment_index = 0, set = 1, binding = 2) uniform subpassInput RtSampler;
-			layout(input_attachment_index = 1, set = 1, binding = 4) uniform subpassInput DepthSampler;
+			layout(input_attachment_index = 1, set = 1, binding = 3) uniform subpassInput DepthSampler;
 			vec4 sample_from_rt() { return subpassLoad(RtSampler); }
 			float sample_from_depth() { return subpassLoad(DepthSampler).r; }
 		#elif (PS_FEEDBACK_LOOP_IS_NEEDED_RT && !PS_ROV_COLOR)
 			layout(input_attachment_index = 0, set = 1, binding = 2) uniform subpassInput RtSampler;
 			vec4 sample_from_rt() { return subpassLoad(RtSampler); }
 		#elif (PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && !PS_ROV_DEPTH)
-			layout(input_attachment_index = 0, set = 1, binding = 4) uniform subpassInput DepthSampler;
+			layout(input_attachment_index = 0, set = 1, binding = 3) uniform subpassInput DepthSampler;
 			float sample_from_depth() { return subpassLoad(DepthSampler).r; }
 		#endif
 	#endif
 #endif
 
 #if PS_DATE > 0
-layout(set = 1, binding = 3) uniform texture2D PrimMinTexture;
+layout(set = 1, binding = 4) uniform texture2D PrimMinTexture;
 #endif
 
 #if ZWRITE && !PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH
@@ -1363,7 +1363,7 @@ vec4 tfx(vec4 T, vec4 C)
 	C_out = min(C_out, 255.0f);
 #endif
 
-	return C_out;
+	return floor(C_out);
 }
 
 bool atst(vec4 C)

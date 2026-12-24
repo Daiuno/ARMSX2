@@ -871,22 +871,26 @@ bool GSDevice11::CreateSwapChain()
 			m_using_flip_model_swap_chain ? "flip-discard" : "discard");
 		hr = m_dxgi_factory->CreateSwapChainForHwnd(
 			m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
-	}
 
-	if (FAILED(hr) && m_using_flip_model_swap_chain)
-	{
-		Console.Warning("D3D11: Failed to create a flip-discard swap chain, trying discard.");
-		swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-		swap_chain_desc.Flags = 0;
-		m_using_flip_model_swap_chain = false;
-		m_using_allow_tearing = false;
-
-		hr = m_dxgi_factory->CreateSwapChainForHwnd(
-			m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
 		if (FAILED(hr))
 		{
-			Console.Error("D3D11: CreateSwapChainForHwnd failed: 0x%08X", hr);
-			return false;
+			if (m_using_flip_model_swap_chain)
+			{
+				Console.Warning("D3D11: Failed to create a flip-discard swap chain, trying discard.");
+				swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+				swap_chain_desc.Flags = 0;
+				m_using_flip_model_swap_chain = false;
+				m_using_allow_tearing = false;
+
+				hr = m_dxgi_factory->CreateSwapChainForHwnd(
+					m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+			}
+
+			if (FAILED(hr))
+			{
+				Console.Error("D3D11: Failed to create windowed swap chain: 0x%08X", hr);
+				return false;
+			}
 		}
 	}
 
@@ -3277,20 +3281,15 @@ void GSDevice11::RenderHW(GSHWDrawConfig& config)
 		m_ctx->ClearDepthStencilView(*static_cast<GSTexture11*>(draw_ds), D3D11_CLEAR_STENCIL, 0.0f, 1);
 
 	SendHWDraw(config, rt_feedbackloop_pass1 ? draw_rt_clone : nullptr, draw_rt, ds_feedbackloop_pass1 ? draw_ds_clone : nullptr, draw_ds_as_rt ? draw_ds_as_rt : draw_ds,
-		config.require_one_barrier, config.require_full_barrier, rtsize);
+		config.require_one_barrier, config.require_full_barrier, rtsize, 
+		config.blend_multi_pass.blend.IsEffective(config.colormask) && !config.blend_multi_pass.require_full_barrier,
+		config.blend_multi_pass.blend.IsEffective(config.colormask) && config.blend_multi_pass.require_full_barrier);
 
-	if (config.blend_multi_pass.enable)
-	{
-		config.ps.no_color1 = config.blend_multi_pass.no_color1;
-		config.ps.blend_hw = config.blend_multi_pass.blend_hw;
-		config.ps.dither = config.blend_multi_pass.dither;
-		SetupPS(config.ps, &config.cb_ps, config.sampler);
-		SetupOM(config.depth, OMBlendSelector(config.colormask, config.blend_multi_pass.blend), config.blend_multi_pass.blend.constant);
-		Draw(config);
-	}
-
+	// Alpha second pass.
 	if (config.alpha_second_pass.enable)
 	{
+		// TODO: BLend multipass expansion.
+
 		if (config.cb_ps.FogColor_AREF.a != config.alpha_second_pass.ps_aref)
 		{
 			config.cb_ps.FogColor_AREF.a = config.alpha_second_pass.ps_aref;
@@ -3305,7 +3304,7 @@ void GSDevice11::RenderHW(GSHWDrawConfig& config)
 		const bool one_barrier = config.alpha_second_pass.require_one_barrier && m_features.multidraw_fb_copy;
 		SetupOM(config.alpha_second_pass.depth, OMBlendSelector(config.alpha_second_pass.colormask, config.blend), config.blend.constant);
 		SendHWDraw(config, rt_feedbackloop_pass2 ? draw_rt_clone : nullptr, draw_rt, ds_feedbackloop_pass2 ? draw_ds_clone : nullptr, draw_ds_as_rt ? draw_ds_as_rt : draw_ds,
-			one_barrier, config.alpha_second_pass.require_full_barrier, rtsize);
+			one_barrier, config.alpha_second_pass.require_full_barrier, rtsize, false, false);
 	}
 
 	if (colclip_rt)
@@ -3379,13 +3378,15 @@ void GSDevice11::FeedbackCopyAndBind(const GSHWDrawConfig& config,
 
 void GSDevice11::SendHWDraw(const GSHWDrawConfig& config,
 	GSTexture* draw_rt_clone, GSTexture* draw_rt, GSTexture* draw_ds_clone, GSTexture* draw_ds,
-	const bool one_barrier, const bool full_barrier, GSVector2i rtsize)
+	const bool one_barrier, const bool full_barrier, GSVector2i rtsize,
+	const bool blend_multipass_one_barrier, const bool blend_multipass_full_barrier)
 {
 #ifdef PCSX2_DEVBUILD
 	if ((one_barrier || full_barrier) && !(config.IsFeedbackLoopRT(config.ps) || config.IsFeedbackLoopDepth(config.ps))) [[unlikely]]
 		Console.Warning("D3D11: Possible unnecessary copy detected.");
 #endif
 
+	// Texture barriers / Frame buffer copies
 	if (full_barrier)
 	{
 		const u32 draw_list_size = static_cast<u32>(config.drawlist->size());
@@ -3416,10 +3417,69 @@ void GSDevice11::SendHWDraw(const GSHWDrawConfig& config,
 	if (one_barrier)
 	{
 		FeedbackCopyAndBind(config, draw_rt, draw_rt_clone, draw_ds, draw_ds_clone, config.drawarea, config.samplearea);
+		Draw(config);
+
+		return;
 	}
 
+	// Blend Multipass
+	if (blend_multipass_one_barrier || blend_multipass_full_barrier)
+	{
+		// Pixel shader setup.
+		PSSelector blend_multi_pass_ps = config.ps;
+		blend_multi_pass_ps.no_color1 = config.blend_multi_pass.no_color1;
+		blend_multi_pass_ps.blend_hw = config.blend_multi_pass.blend_hw;
+		blend_multi_pass_ps.dither = config.blend_multi_pass.dither;
+
+		// Full barrier
+		if (blend_multipass_full_barrier)
+		{
+			const u32 draw_list_size = static_cast<u32>(config.drawlist->size());
+			const u32 indices_per_prim = config.indices_per_prim;
+
+			pxAssert(config.drawlist && !config.drawlist->empty());
+
+			for (u32 n = 0, p = 0; n < draw_list_size; n++)
+			{
+				const u32 count = config.drawlist->at(n) * indices_per_prim;
+
+				// Normal draw
+				// If adding blend multipass with alpha second pass add SetupPS, SetupOM.
+				SetupPS(config.ps, &config.cb_ps, config.sampler);
+				SetupOM(config.depth, OMBlendSelector(config.colormask, config.blend), config.blend.constant);
+				Draw(config, p, count);
+
+				// Blend multipass draw
+				SetupPS(blend_multi_pass_ps, &config.cb_ps, config.sampler);
+				SetupOM(config.depth, OMBlendSelector(config.colormask, config.blend_multi_pass.blend), config.blend_multi_pass.blend.constant);
+				Draw(config, p, count);
+
+				p += count;
+			}
+
+			return;
+		}
+
+		// One barrier
+		if (blend_multipass_one_barrier)
+		{
+			// Normal draw
+			// If adding blend multipass with alpha second pass add SetupPS, SetupOM.
+			Draw(config);
+
+			// Blend multipass draw
+			SetupPS(blend_multi_pass_ps, &config.cb_ps, config.sampler);
+			SetupOM(config.depth, OMBlendSelector(config.colormask, config.blend_multi_pass.blend), config.blend_multi_pass.blend.constant);
+			Draw(config);
+
+			return;
+		}
+	}
+
+	// Draw
 	Draw(config);
 
+	// Raster Order Views
 	if (config.ps.HasColorROV() || config.ps.HasDepthROV())
 		g_perfmon.Put(GSPerfMon::DrawCallsROV, 1);
 }

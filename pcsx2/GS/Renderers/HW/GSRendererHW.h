@@ -72,7 +72,7 @@ private:
 	// Require special argument
 	bool OI_BlitFMV(GSTextureCache::Target* _rt, GSTextureCache::Source* t, const GSVector4i& r_draw);
 	bool TryGSMemClear(bool no_rt, bool preserve_rt, bool invalidate_rt, u32 rt_end_bp, bool no_ds,
-		bool preserve_z, bool invalidate_z, u32 ds_end_bp);
+		bool preserve_z, bool invalidate_z, u32 ds_end_bp, bool no_tc_update = false);
 	void ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, u32 vert_color);
 	bool DetectDoubleHalfClear(bool& no_rt, bool& no_ds);
 	bool DetectStripedDoubleClear(bool& no_rt, bool& no_ds);
@@ -258,6 +258,7 @@ private:
 	void ConfigureROV(bool color_rov, bool depth_rov); // Actual config for ROV
 	void ConvertTextureTypeROV(GSTextureCache::Target* rt, GSTextureCache::Target* ds); // Convert to RW capable textures if needed.
 	void ConvertTextureTypeROVSingle(GSTextureCache::Target* tgt, bool shader_write); // Helper to do the above.
+	void SetupDualSourceBlend();
 
 	void SetTCOffset();
 	bool NextDrawColClip() const;
@@ -306,6 +307,7 @@ private:
 
 	bool m_process_texture = false;
 	bool m_downscale_source = false;
+	bool m_source_draw_overlap = false;
 
 	TextureShuffleInfo m_texture_shuffle;
 

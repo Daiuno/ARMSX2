@@ -47,6 +47,8 @@ public:
 		bool vk_khr_driver_properties : 1;
 		bool vk_khr_shader_non_semantic_info : 1;
 		bool vk_khr_synchronization2 : 1;
+		bool vk_khr_push_descriptor : 1;
+		bool vk_khr_create_renderpass2 : 1;
 		bool vk_ext_attachment_feedback_loop_layout : 1;
 		bool vk_ext_fragment_shader_interlock : 1;
 	};
@@ -82,6 +84,9 @@ public:
 
 	/// Returns true if running on an AMD GPU.
 	__fi bool IsDeviceAMD() const { return (m_device_properties.vendorID == 0x1002); }
+
+	/// Returns true if running on the Intel Windows driver.
+	__fi bool IsDriverIntelProprietary() const { return (m_device_driver_properties.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS); }
 
 	// Creates a simple render pass.
 	VkRenderPass GetRenderPass(
@@ -228,6 +233,7 @@ private:
 		// [0] - Init (upload) command buffer, [1] - draw command buffer
 		VkCommandPool command_pool = VK_NULL_HANDLE;
 		std::array<VkCommandBuffer, 2> command_buffers{VK_NULL_HANDLE, VK_NULL_HANDLE};
+		VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
 		VkFence fence = VK_NULL_HANDLE;
 		u64 fence_counter = 0;
 		s32 spin_id = -1;
@@ -326,14 +332,20 @@ public:
 	{
 		switch (type)
 		{
-			default:
-				pxFailRel("Impossible.");
-			case ResourceType::SRV:
-				return GSTextureVK::Layout::ShaderReadOnly;
-			case ResourceType::UAV:
-				return GSTextureVK::Layout::ReadWriteImage;
+			case ResourceType::SRV: return GSTextureVK::Layout::ShaderReadOnly;
+			case ResourceType::UAV: return GSTextureVK::Layout::ReadWriteImage;
 		}
+		pxFail("Invalid case");
+		return GSTextureVK::Layout::ShaderReadOnly;
 	}
+
+	enum class PipelineLayout
+	{
+		Undefined,
+		TFX,
+		TFXROV,
+		Utility
+	};
 
 	using FramebufferInfo = GSTextureVK::FramebufferInfo;
 	using FeedbackLoopFlags = FeedbackLoopFlagsVK;
@@ -370,6 +382,7 @@ public:
 		__fi bool IsRTFeedbackLoop() const { return ::IsRTFeedbackLoop(feedback_loop_flags); }
 		__fi bool IsDepthFeedbackLoop() const { return ::IsDepthFeedbackLoop(feedback_loop_flags); }
 		__fi bool IsTestingAndSamplingDepth() const { return ::IsTestingAndSamplingDepth(feedback_loop_flags); }
+		__fi PipelineLayout Layout() const { return ps.HasColorROV() || ps.HasDepthROV() ? PipelineLayout::TFXROV : PipelineLayout::TFX; }
 	};
 	static_assert(sizeof(PipelineSelector) == 32, "Pipeline selector is 32 bytes");
 
@@ -403,10 +416,8 @@ public:
 		TFX_TEXTURE_TEXTURE = 0,
 		TFX_TEXTURE_PALETTE,
 		TFX_TEXTURE_RT,
-		TFX_TEXTURE_PRIMID,
 		TFX_TEXTURE_DEPTH,
-		TFX_TEXTURE_RT_ROV,
-		TFX_TEXTURE_DEPTH_ROV,
+		TFX_TEXTURE_PRIMID,
 
 		NUM_TFX_TEXTURES
 	};
@@ -415,13 +426,16 @@ private:
 	std::unique_ptr<VKSwapChain> m_swap_chain;
 	bool m_resize_requested = false;
 	bool m_is_presenting = false;
+	uint32_t m_descriptor_pool_multiplier = 1;
 
 	VkDescriptorSetLayout m_utility_ds_layout = VK_NULL_HANDLE;
 	VkPipelineLayout m_utility_pipeline_layout = VK_NULL_HANDLE;
 
 	VkDescriptorSetLayout m_tfx_ubo_ds_layout = VK_NULL_HANDLE;
 	VkDescriptorSetLayout m_tfx_texture_ds_layout = VK_NULL_HANDLE;
+	VkDescriptorSetLayout m_tfx_texture_rov_ds_layout = VK_NULL_HANDLE;
 	VkPipelineLayout m_tfx_pipeline_layout = VK_NULL_HANDLE;
+	VkPipelineLayout m_tfx_rov_pipeline_layout = VK_NULL_HANDLE;
 
 	VKStreamBuffer m_vertex_stream_buffer;
 	VKStreamBuffer m_index_stream_buffer;
@@ -513,6 +527,7 @@ private:
 	bool CreateBuffers();
 	bool CreatePipelineLayouts();
 	bool CreateRenderPasses();
+	bool CreateDescriptorPools();
 
 	bool CompileConvertPipelines();
 	bool CompilePresentPipelines();
@@ -647,8 +662,8 @@ public:
 	void UploadHWDrawVerticesAndIndices(GSHWDrawConfig& config);
 	VkImageLayout GetFeedbackLoopLayout() const;
 	VkDependencyFlags GetFeedbackBarrierDependencyFlags(bool by_region) const;
-	VkAccessFlags2 GetFeedbackLoopInputAccessFlags() const;
-	void FeedbackBarrier(GSTextureVK* rt, GSTextureVK* ds, bool by_region);
+	VkAccessFlags2 GetFeedbackLoopInputAccessFlags(bool in_render_pass) const;
+	void FeedbackBarrier(GSTextureVK* rt, GSTextureVK* ds, bool in_render_pass);
 	void SendHWDraw(const GSHWDrawConfig& config, GSTextureVK* draw_rt, GSTextureVK* draw_ds,
 		bool one_barrier, bool full_barrier);
 
@@ -673,7 +688,8 @@ public:
 
 	/// Binds all dirty state to the command buffer.
 	bool ApplyUtilityState(bool already_execed = false);
-	bool ApplyTFXState(bool already_execed = false);
+	bool ApplyTFXState(PipelineLayout layout, bool already_execed = false);
+	bool AllocateDescriptorSet(VkDescriptorSet* out, const VkDescriptorSetLayout& layout);
 
 	void SetIndexBuffer(VkBuffer buffer);
 	void SetBlendConstants(u8 color);
@@ -702,7 +718,7 @@ public:
 private:
 	enum DIRTY_FLAG : u32
 	{
-		DIRTY_FLAG_TFX_TEXTURE_0 = (1 << 0), // 0, 1, 2, 3, 4, 5, 6
+		DIRTY_FLAG_TFX_TEXTURE_0 = (1 << 0), // 0, 1, 2, 3, 4
 		DIRTY_FLAG_TFX_UBO = (1 << 7),
 		DIRTY_FLAG_UTILITY_TEXTURE = (1 << 8),
 		DIRTY_FLAG_BLEND_CONSTANTS = (1 << 9),
@@ -718,15 +734,12 @@ private:
 		DIRTY_FLAG_TFX_TEXTURE_TEX = (DIRTY_FLAG_TFX_TEXTURE_0 << 0),
 		DIRTY_FLAG_TFX_TEXTURE_PALETTE = (DIRTY_FLAG_TFX_TEXTURE_0 << 1),
 		DIRTY_FLAG_TFX_TEXTURE_RT = (DIRTY_FLAG_TFX_TEXTURE_0 << 2),
-		DIRTY_FLAG_TFX_TEXTURE_PRIMID = (DIRTY_FLAG_TFX_TEXTURE_0 << 3),
-		DIRTY_FLAG_TFX_TEXTURE_DEPTH = (DIRTY_FLAG_TFX_TEXTURE_0 << 4),
-		DIRTY_FLAG_TFX_TEXTURE_RT_ROV = (DIRTY_FLAG_TFX_TEXTURE_0 << 5),
-		DIRTY_FLAG_TFX_TEXTURE_DEPTH_ROV = (DIRTY_FLAG_TFX_TEXTURE_0 << 6),
+		DIRTY_FLAG_TFX_TEXTURE_DEPTH = (DIRTY_FLAG_TFX_TEXTURE_0 << 3),
+		DIRTY_FLAG_TFX_TEXTURE_PRIMID = (DIRTY_FLAG_TFX_TEXTURE_0 << 4),
 
 		DIRTY_FLAG_TFX_TEXTURES = DIRTY_FLAG_TFX_TEXTURE_TEX | DIRTY_FLAG_TFX_TEXTURE_PALETTE |
-		                          DIRTY_FLAG_TFX_TEXTURE_RT | DIRTY_FLAG_TFX_TEXTURE_PRIMID |
-		                          DIRTY_FLAG_TFX_TEXTURE_DEPTH | DIRTY_FLAG_TFX_TEXTURE_RT_ROV |
-		                          DIRTY_FLAG_TFX_TEXTURE_DEPTH_ROV,
+		                          DIRTY_FLAG_TFX_TEXTURE_RT | DIRTY_FLAG_TFX_TEXTURE_DEPTH |
+		                          DIRTY_FLAG_TFX_TEXTURE_PRIMID,
 
 		DIRTY_BASE_STATE = DIRTY_FLAG_INDEX_BUFFER | DIRTY_FLAG_PIPELINE | DIRTY_FLAG_VIEWPORT | DIRTY_FLAG_SCISSOR |
 		                   DIRTY_FLAG_BLEND_CONSTANTS | DIRTY_FLAG_LINE_WIDTH,
@@ -734,13 +747,6 @@ private:
 		DIRTY_UTILITY_STATE = DIRTY_BASE_STATE | DIRTY_FLAG_UTILITY_TEXTURE,
 		DIRTY_CONSTANT_BUFFER_STATE = DIRTY_FLAG_VS_CONSTANT_BUFFER | DIRTY_FLAG_PS_CONSTANT_BUFFER | DIRTY_FLAG_VS_PUSH_CONSTANTS,
 		ALL_DIRTY_STATE = DIRTY_BASE_STATE | DIRTY_TFX_STATE | DIRTY_UTILITY_STATE | DIRTY_CONSTANT_BUFFER_STATE,
-	};
-
-	enum class PipelineLayout
-	{
-		Undefined,
-		TFX,
-		Utility
 	};
 
 	void InitializeState();

@@ -1820,22 +1820,21 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 				         (GSLocalMemory::m_psm[color_psm].bpp >= 16 || (/*possible_shuffle &&*/ GSLocalMemory::m_psm[color_psm].bpp == 8 && GSLocalMemory::m_psm[t->m_TEX0.PSM].bpp >= 16)) && // Channel shuffles or non indexed lookups.
 				         t->m_age <= 1 && (!found_t || t->m_last_draw > dst->m_last_draw) /*&& CanTranslate(bp, bw, psm, block_boundary_rect, t->m_TEX0.TBP0, t->m_TEX0.PSM, t->m_TEX0.TBW)*/)
 				{
-					if (GSConfig.UserHacks_TargetPageRearranging && GSLocalMemory::m_psm[color_psm].bpp != 8)
-						t->RearrangeTarget(bw);
-
 					const u32 end_block = GSLocalMemory::GetEndBlockAddress(bp, TEX0.TBW, TEX0.PSM, r);
 					const u32 adj_bp = (end_block < t->m_TEX0.TBP0 && t->UnwrappedEndBlock() > GS_MAX_BLOCKS) ? (bp + GS_MAX_BLOCKS) : bp;
-					
-					u32 horz_page_offset = ((adj_bp - t->m_TEX0.TBP0) >> 5) % std::max(1U, t->m_TEX0.TBW);
-					if (GSConfig.UserHacks_TargetPageRearranging && GSLocalMemory::m_psm[color_psm].bpp != 8 && (((horz_page_offset * 64) + r.width()) > (t->m_TEX0.TBW * 64) || (r.w / psm_s.pgs.y) > 1))
+					const GSVector2i& page_size = GSLocalMemory::m_psm[t->m_TEX0.PSM].pgs;
+
+					if (GSConfig.UserHacks_TargetPageRearranging && GSLocalMemory::m_psm[color_psm].bpp != 8 &&
+						(((r.x & ~(page_size.x - 1)) != ((r.z - 1) & ~(page_size.x - 1))) || ((r.y & ~(page_size.y - 1)) != ((r.w - 1) & ~(page_size.y - 1)))))
 					{
 						InvalidateSourcesFromTarget(t);
 						t->RearrangeTarget(bw);
 					}
 
+					u32 horz_page_offset = ((adj_bp - t->m_TEX0.TBP0) >> 5) % std::max(1U, t->m_TEX0.TBW);
+
 					const u32 rt_tbw = std::max(1U, t->m_TEX0.TBW);
 					horz_page_offset = ((adj_bp - t->m_TEX0.TBP0) >> 5) % rt_tbw;
-					const GSVector2i& page_size = GSLocalMemory::m_psm[t->m_TEX0.PSM].pgs;
 					// when checking if there's page boundary crossing, we need to check from any offset in to the page, not just the raw height, which could be less than a page.
 					const int height_from_offset = block_boundary_rect.w - (block_boundary_rect.y & ~(page_size.y - 1));
 
@@ -3864,14 +3863,19 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 					}
 
 					const int dst_offset_height = ((page_diff / new_buffer_width) * GSLocalMemory::m_psm[old_dst->m_TEX0.PSM].pgs.y);
-					const int texture_height = (dst->m_TEX0.TBW == old_dst->m_TEX0.TBW) ? (dst_offset_height + old_dst->m_valid.w) : (dst_offset_height + overlapping_pages_height);
-
-					if (texture_height > dst->m_unscaled_size.y && !dst->ResizeTexture(dst->m_unscaled_size.x, texture_height, true))
+					// Need this later for the copy
+					const int old_texture_height = (dst->m_TEX0.TBW == old_dst->m_TEX0.TBW) ? (dst_offset_height + old_dst->m_valid.w) : (dst_offset_height + overlapping_pages_height);
+					const int texture_height = std::max(dst->m_valid.w, old_texture_height);
+					const int texture_width = std::max(dst->m_valid.z, (dst->m_TEX0.TBW == old_dst->m_TEX0.TBW) ? std::max(dst->m_unscaled_size.x, old_dst->m_unscaled_size.x) : dst->m_unscaled_size.x);
+					if ((texture_height > dst->m_unscaled_size.y || texture_width > dst->m_unscaled_size.x))
 					{
-						// Resize failed, probably ran out of VRAM, better luck next time. Fall back to CPU.
-						DevCon.Warning("Failed to resize target on preload? Draw %lld", GSState::s_n);
-						i++;
-						continue;
+						if (!dst->ResizeTexture(texture_width, texture_height, true))
+						{
+							// Resize failed, probably ran out of VRAM, better luck next time. Fall back to CPU
+							DevCon.Warning("Failed to resize target on preload? Draw %lld", GSState::s_n);
+							i++;
+							continue;
+						}
 					}
 
 					const int dst_offset_width = (page_diff % new_buffer_width) * GSLocalMemory::m_psm[old_dst->m_TEX0.PSM].pgs.x;
@@ -3882,7 +3886,7 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 					if (((!hw_clear && (preserve_target || preload)) || dst_rect_scale.rintersect(draw_rect).rempty()) && dst->GetScale() == old_dst->GetScale())
 					{
 						int copy_width = ((old_dst->m_texture->GetWidth()) > (dst->m_texture->GetWidth()) ? (dst->m_texture->GetWidth()) : old_dst->m_texture->GetWidth()) - dst_offset_scaled_width;
-						int copy_height = (texture_height - dst_offset_height) * old_dst->m_scale;
+						int copy_height = (old_texture_height - dst_offset_height) * old_dst->m_scale;
 
 						GL_INS("TC: RT double buffer copy from FBP 0x%x, %dx%d => %d,%d", old_dst->m_TEX0.TBP0, copy_width, copy_height, 0, dst_offset_scaled_height);
 
@@ -8122,6 +8126,12 @@ void GSTextureCache::Target::RearrangeTarget(u32 new_bw, bool recycle)
 		const int new_x_size = ((new_valid.z + page_masks.x) & ~page_masks.x);
 		const int new_y_size = ((new_valid.w + page_masks.y) & ~page_masks.y);
 		const GSVector2i new_scaled_size = {new_x_size * static_cast<int>(m_scale), new_y_size * static_cast<int>(m_scale)};
+
+		if (new_scaled_size.x > g_gs_device->GetMaxTextureSize() || new_scaled_size.y > g_gs_device->GetMaxTextureSize())
+		{
+			DbgCon.Warning("Rearrange would exceed device texture size limit of %d in one or more directions, aborting", g_gs_device->GetMaxTextureSize());
+			return;
+		}
 
 		GSTexture* tex = g_gs_device->CreateCompatible(m_texture, new_scaled_size, false);
 

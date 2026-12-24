@@ -1471,8 +1471,8 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 					"For step-by-step help with this process, please consult the setup guide at {}.\n\n"
 					"PCSX2 will be able to run once you've placed your BIOS image inside the folder named \"bios\" within the data directory "
 					"(Tools Menu -> Open Data Directory)."),
-				PCSX2_DOCUMENTATION_BIOS_URL_SHORTENED);
-			return VMBootResult::StartupFailure;
+				PCSX2_DOCUMENTATION_BIOS_URL);
+			return VMBootResult::MissingBIOS;
 		}
 
 		// Must happen after BIOS load, depends on BIOS version.
@@ -1758,10 +1758,11 @@ void VMManager::Shutdown(bool save_resume_state)
 	FWclose();
 	FileMcd_EmuClose();
 
-	// If the fullscreen UI is running, do a hardware reset on the GS
-	// so that the texture cache and targets are all cleared.
+	// If the fullscreen UI is running, close the save state selector and do a hardware
+	// reset on the GS so that the texture cache and targets are all cleared.
 	if (s_gs_open_on_initialize)
 	{
+		MTGS::RunOnGSThread(&SaveStateSelectorUI::DestroyTextures);
 		MTGS::WaitGS(false, false, false);
 		MTGS::ResetGS(true);
 		MTGS::GameChanged();

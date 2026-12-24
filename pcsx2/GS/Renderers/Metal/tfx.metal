@@ -407,7 +407,7 @@ vertex MainVSOut vs_main_expand(
 			if (vid & 1)
 				point.p.x += cb.point_size.x;
 			if (vid & 2)
-				point.p.y += cb.point_size.y;
+				point.p.y -= cb.point_size.y; // -Y is down on Metal
 			return point;
 		}
 		case VSExpand::Line:
@@ -1203,7 +1203,7 @@ struct PSMain
 		if (PS_TFX == 0 || PS_TFX == 2 || PS_TFX == 3)
 			C_out = min(C_out, 255.f);
 
-		return C_out;
+		return floor(C_out);
 	}
 
 	bool atst(float4 C)
